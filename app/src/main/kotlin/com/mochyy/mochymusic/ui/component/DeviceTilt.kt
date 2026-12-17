@@ -17,22 +17,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlin.math.abs
 
 // how far the card leans per degree the phone is tipped, and the most it ever leans
 private const val Follow = 0.9f
 
-// each reading pulls the resting position this much towards how the phone is held now, so the card
-// answers a movement and then settles back level instead of staying leant while you sit still
+// each reading pulls the resting position this much towards how the phone is held now, so the card answers a movement and then settles back level instead of staying leant while you sit still
 private const val Recentre = 0.012f
 
 // each reading moves the lean this much of the way to where it's heading: smooth, never laggy
 private const val Smooth = 0.22f
 
-/**
- * How far the phone has been tipped from the way it's being held, as a lean for a card to follow
- * (degrees, ready for graphicsLayer's rotationX / rotationY). Changes ~60 times a second, so read it
- * in a graphicsLayer or draw lambda only; nothing recomposes.
- */
+// a phone lying still still jitters by hundredths of a degree; leans smaller than this aren't drawn, so the card stops redrawing
+private const val StillDegrees = 0.05f
+
+// how far the phone has been tipped from the way it's being held as a lean for a card to follow in degrees ready for the layer's rotation, changes about 60 times a second so read it in a graphics layer or draw lambda only and nothing recomposes
 @Stable
 class DeviceTilt internal constructor() {
     /** for graphicsLayer.rotationX: the phone's top edge tipping towards or away from you */
@@ -44,18 +43,22 @@ class DeviceTilt internal constructor() {
         internal set
 }
 
-/**
- * Listens to the game rotation vector (gyro and accelerometer, no compass, so it doesn't jump near
- * metal) while the screen is resumed, and only then. Phones without one get a card that just
- * doesn't lean: [DeviceTilt] stays at zero.
- */
+// listens to the game rotation vector, gyro and accelerometer with no compass so it doesn't jump near metal, while the screen is resumed and only then, phones without one get a card that just doesn't lean and the tilt stays at zero
 @Composable
-fun rememberDeviceTilt(maxDegrees: Float = 14f): DeviceTilt {
+fun rememberDeviceTilt(
+    maxDegrees: Float = 14f,
+    active: Boolean = true,
+): DeviceTilt {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val tilt = remember { DeviceTilt() }
 
-    DisposableEffect(context, lifecycleOwner) {
+    DisposableEffect(context, lifecycleOwner, active) {
+        if (!active) {
+            tilt.rotationX = 0f
+            tilt.rotationY = 0f
+            return@DisposableEffect onDispose { }
+        }
         val sensors = context.getSystemService(SensorManager::class.java)
         val sensor = sensors?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
             ?: sensors?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
@@ -65,6 +68,8 @@ fun rememberDeviceTilt(maxDegrees: Float = 14f): DeviceTilt {
         val angles = FloatArray(3)
         var restPitch = Float.NaN
         var restRoll = Float.NaN
+        var leanX = 0f
+        var leanY = 0f
 
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
@@ -83,8 +88,12 @@ fun rememberDeviceTilt(maxDegrees: Float = 14f): DeviceTilt {
 
                 val targetX = (-dPitch * Follow).coerceIn(-maxDegrees, maxDegrees)
                 val targetY = (dRoll * Follow).coerceIn(-maxDegrees, maxDegrees)
-                tilt.rotationX += (targetX - tilt.rotationX) * Smooth
-                tilt.rotationY += (targetY - tilt.rotationY) * Smooth
+                leanX += (targetX - leanX) * Smooth
+                leanY += (targetY - leanY) * Smooth
+                if (abs(leanX - tilt.rotationX) >= StillDegrees || abs(leanY - tilt.rotationY) >= StillDegrees) {
+                    tilt.rotationX = leanX
+                    tilt.rotationY = leanY
+                }
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -100,6 +109,8 @@ fun rememberDeviceTilt(maxDegrees: Float = 14f): DeviceTilt {
                 sensors.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
             } else {
                 sensors.unregisterListener(listener)
+                leanX = 0f
+                leanY = 0f
                 tilt.rotationX = 0f
                 tilt.rotationY = 0f
             }

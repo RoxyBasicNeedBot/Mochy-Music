@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -61,6 +62,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochyy.mochymusic.LocalPlayerConnection
+import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.constants.LyricsHighBloomKey
 import com.mochyy.mochymusic.constants.LyricsMotionStyle
 import com.mochyy.mochymusic.constants.LyricsMotionStyleKey
@@ -73,6 +75,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlin.math.roundToInt
 import com.mochyy.mochymusic.ui.utils.AppMotion
 
@@ -85,10 +88,7 @@ private const val TickerMotionScale = 17f / 32f
 /** Soft edges where the line runs past the card. */
 private val TickerEdgeFade = 18.dp
 
-/**
- * How far into the card the sweep is kept while a long line slides. Past the middle, so the reader
- * still sees a little of what's coming.
- */
+// how far into the card the sweep is kept while a long line slides, past the middle so the reader still sees a little of what's coming
 private const val SweepKeepFraction = 0.62f
 
 /** Critically damped follow time of the sideways slide: it trails the sweep, never jumps. */
@@ -121,10 +121,7 @@ private val LineStart = TransformOrigin(0f, 0.5f)
 /** A tall card's other changes (a seek, a break) roll this share of a row instead of a whole one. */
 private const val TallRollShare = 0.35f
 
-/**
- * Where a tall card's pieces sit, shared between its row and the list under it, so that the next
- * line can rise into the row from exactly where it was showing in the list.
- */
+// where a tall card's pieces sit, shared between its row and the list under it so the next line can rise into the row from exactly where it was showing
 @Stable
 private class TickerStack {
     /** how tall each line's reading and translation are under the row, px */
@@ -143,10 +140,7 @@ private fun firstShownFrom(lines: List<LyricsEntry>, from: Int): Int {
     return i
 }
 
-/**
- * A plain step forward: [to] is the line a tall card was already listing first under [from], so it
- * can rise from there. A seek or a skip has no such place to come from.
- */
+// a plain step forward where the new line is the one a tall card already listed first under the old one so it can rise from there, a seek or skip has no such place
 private fun risesFromList(lines: List<LyricsEntry>, from: TickerSlot, to: TickerSlot): Boolean =
     to.kind == TickerSlot.LINE &&
         (from.kind == TickerSlot.LINE || from.kind == TickerSlot.GAP) &&
@@ -187,15 +181,7 @@ internal fun tickerSlot(lines: List<LyricsEntry>, position: Long): TickerSlot {
     return TickerSlot(TickerSlot.LINE, index)
 }
 
-/**
- * The lyrics page, card-sized: the current line with the same karaoke sweep and letter motion. A
- * line too long for the card slides left as it's sung, keeping the sweep in view, and each new line
- * rolls up from below as the last one leaves. On a tall card, where the next line is already
- * showing underneath, it rises from there instead and grows into the row.
- *
- * Only the slot (which line, or a gap) is collected from the playback position, so the card
- * recomposes once per line, not on every position tick; the sweep itself runs in frame callbacks.
- */
+// the lyrics page at card size, the current line with the same karaoke sweep and letter motion, a long line slides left as it's sung, and only the slot is collected from the position so the card recomposes once per line
 @Composable
 internal fun MiniLyricsTicker(
     lines: List<LyricsEntry>,
@@ -203,10 +189,7 @@ internal fun MiniLyricsTicker(
     loaded: Boolean,
     morph: CardMorphState,
     modifier: Modifier = Modifier,
-    /**
-     * How much taller than usual the card is, px (pulled in the player editor). The line keeps the
-     * card's usual row at the top; under it go its reading, its translation and the lines after it.
-     */
+    // how much taller than usual the card is in px, the line keeps the card's usual row at the top and its reading, translation and the lines after it go under
     growthProvider: () -> Float = { 0f },
 ) {
     val playerConnection = LocalPlayerConnection.current ?: return
@@ -214,7 +197,7 @@ internal fun MiniLyricsTicker(
     val rowPx = with(LocalDensity.current) { PlayerCardHeight.roundToPx() }
     // frame-accurate, so the card's sweep and gap dots glide instead of stepping with the poller
     val positionProvider = remember(playerConnection) {
-        PlaybackClock({ playerConnection.player }, { playerConnection.lyricsOffsetMs.value.toLong() })
+        PlaybackClock(playerConnection) { playerConnection.lyricsOffsetMs.value.toLong() }
     }
     val slot by remember(lines, playerConnection) {
         combine(playerConnection.progressState, playerConnection.lyricsOffsetMs) { progress, offsetMs ->
@@ -226,8 +209,7 @@ internal fun MiniLyricsTicker(
     val waveEnabled = motionStyle.shaded
     val (highBloom) = rememberPreference(LyricsHighBloomKey, defaultValue = true)
 
-    // Still looking the lyrics up is its own state, so the dots hand over to the first line (or to
-    // "No lyrics") with the same roll as any line change.
+    // still looking the lyrics up is its own state so the dots hand over to the first line or to no lyrics with the same roll as any line change
     val shown = if (!loaded && slot.kind == TickerSlot.EMPTY) TickerSlot(TickerSlot.LOADING, -1) else slot
 
     val density = LocalDensity.current
@@ -235,18 +217,13 @@ internal fun MiniLyricsTicker(
     val stepPx = with(density) { UpcomingLineHeight.toPx() }
     val stack = remember(lines) { TickerStack() }
 
-    // The line gets the card's own row; a taller card hangs the line's reading and translation
-    // under it and lists what comes next below those, as its own list that scrolls up a line at a
-    // time (see TickerUpcoming). Clipped as a whole.
+    // the line gets the card's own row, a taller card hangs the reading and translation under it and lists what comes next below as its own list, clipped as a whole
     Column(modifier = modifier.clipToBounds()) {
         AnimatedContent(
             targetState = shown,
             transitionSpec = {
                 if (tall && risesFromList(lines, initialState, targetState)) {
-                    // The next line was already showing under this one, small and dim. It rises from
-                    // that spot, growing and brightening into the row, while this line and its
-                    // readings lift away by the same amount: one scroll, nothing swapped out.
-                    // Measured once, here, so the list gliding on can't pull it mid-flight.
+                    // the next line was already showing under this one so it rises from that spot growing and brightening into the row while this line lifts away by the same amount, measured once so the gliding list can't pull it mid flight
                     val rise = (rowPx / 2f - tuckPx + stack.listTop.value + stepPx / 2f).roundToInt()
                     val synced = !lines[targetState.index].words.isNullOrEmpty()
                     val startAlpha = (NextLineAlpha / (if (synced) UnsungAlpha else 1f)).coerceAtMost(1f)
@@ -261,9 +238,7 @@ internal fun MiniLyricsTicker(
                         )
                         .using(SizeTransform(clip = false))
                 } else {
-                    // Anything else: the old line rolls up and out, the new one up and in - the
-                    // lyrics page's scroll, in a card. On a tall card only part of a row, so the
-                    // new line doesn't sweep across the list under it on its way in.
+                    // anything else, the old line rolls up and out and the new one up and in like the lyrics page, only part of a row on a tall card so the new line doesn't sweep across the list
                     val roll = if (tall) (rowPx * TallRollShare).roundToInt() else rowPx
                     (slideInVertically(LineChangeSpring) { minOf(it, roll) } + fadeIn(LineFadeSpring))
                         .togetherWith(slideOutVertically(LineChangeSpring) { -minOf(it, roll) } + fadeOut(LineFadeSpring))
@@ -325,7 +300,7 @@ internal fun MiniLyricsTicker(
                     TickerSlot.LOADING -> LyricsLoadingDots(alignStart = true)
 
                     else -> Text(
-                        text = "No lyrics for this song",
+                        text = stringResource(R.string.video_mode_no_lyrics),
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White.copy(alpha = 0.55f),
@@ -362,19 +337,11 @@ private val UpcomingLineHeight = 17.sp
 
 private val UpcomingScrollSpring = spring<Float>(dampingRatio = 0.86f, stiffness = Spring.StiffnessLow)
 
-/**
- * A reading waits this long before fading in: on a new line, until the line has mostly risen into
- * the row, and on a reading that arrives late, until the list below has started making room.
- */
+// a reading waits before fading in, on a new line until it has mostly risen into the row, and on a late reading until the list below has started making room
 private const val ReadingSettleDelayMs = 140L
 private val ReadingFade = tween<Float>(durationMillis = 260)
 
-/**
- * The lines after the current one on a taller card, under its reading and translation, as many as
- * the card has room for, each dimmer and a little more blurred than the one above. When the song
- * moves on, the list scrolls up one line while the first of them rises into the card's row (see
- * MiniLyricsTicker), and the rest step up and brighten into the places they move to.
- */
+// the lines after the current one on a taller card as many as fit, each dimmer and a little more blurred than the one above, and when the song moves on the list scrolls up one line
 @Composable
 private fun TickerUpcoming(lines: List<LyricsEntry>, slot: TickerSlot, stack: TickerStack, growthProvider: () -> Float) {
     // during a break, the lines after it; at the end, nothing
@@ -394,9 +361,7 @@ private fun TickerUpcoming(lines: List<LyricsEntry>, slot: TickerSlot, stack: Ti
     LaunchedEffect(stack, stepPx) {
         var shownFrom = currentFirst
         stack.listTop.snapTo(stack.readingsOf(currentSlot).toFloat())
-        // One driver for the list's place, so a new line and readings that arrive late never fight.
-        // Moving on starts the list where it was, a line lower, and glides it up to sit under the
-        // new readings; a seek back just shows the new spot.
+        // one driver for the list's place so a new line and late readings never fight, moving on starts the list where it was a line lower and glides it up, a seek back just shows the new spot
         snapshotFlow { currentFirst to stack.readingsOf(currentSlot) }.collectLatest { (first, readings) ->
             when {
                 first > shownFrom -> stack.listTop.snapTo(stack.listTop.value + stepPx)
@@ -423,11 +388,7 @@ private fun TickerUpcoming(lines: List<LyricsEntry>, slot: TickerSlot, stack: Ti
     }
 }
 
-/**
- * The current line's reading and translation, hung under it on a tall card. They fill in as the
- * lyrics' readings pass gets to the line; what isn't there takes no room. [onHeight] gets how tall
- * they are, which is where the list of next lines goes.
- */
+// the current line's reading and translation hung under it on a tall card, they fill in as the readings pass gets to the line, what isn't there takes no room, and the height tells where the list goes
 @Composable
 private fun TickerReadings(
     entry: LyricsEntry,
@@ -454,12 +415,7 @@ private fun SettlingLine(text: String, alpha: Float, italic: Boolean = false) {
     CardExtraLine(text, alpha, italic = italic, modifier = Modifier.graphicsLayer { this.alpha = settled.value })
 }
 
-/**
- * One line further down the lyrics. Blurred through a layer of its own, so the list scrolling
- * moves the finished picture rather than blurring it again each frame. Android 12+ only: on older
- * phones the line is just dimmer. A change of brightness (the line stepping up) eases in on an outer
- * layer, which fades that finished picture rather than blurring it again.
- */
+// one line further down the lyrics blurred through a layer of its own so the scrolling list moves the finished picture, android 12+ only and older phones just get dimmer lines
 @Composable
 private fun UpcomingLine(text: String, alpha: Float, blur: Dp) {
     val shownAlpha = remember { Animatable(alpha) }
@@ -500,17 +456,20 @@ private fun TickerLine(
     val viewport = remember { mutableFloatStateOf(0f) }
     val scroll = remember(entry) { mutableFloatStateOf(0f) }
 
-    // The sideways slide: follows the sweep for a word-synced line, the clock for a line-synced
-    // one. A critically damped follow, so a sweep that jumps (a seek) still glides.
-    LaunchedEffect(entry, karaoke) {
+    val playingState = LocalPlayerConnection.current?.isEffectivelyPlaying?.collectAsState()
+    // the sideways slide follows the sweep for a word synced line and the clock for a lien synced one, critically damped so a sweep that jumps still glides
+    LaunchedEffect(entry, karaoke, positionProvider, lineEndMs) {
         var value = 0f
         var velocity = 0f
         var lastMs = -1L
         while (true) {
+            var settled = false
+            var hasOverflow = false
             withFrameMillis { frameMs ->
                 val dt = if (lastMs < 0L) 0.016f else ((frameMs - lastMs) / 1000f).coerceIn(0f, 0.064f)
                 lastMs = frameMs
                 val overflow = (probe.textWidth - viewport.floatValue).coerceAtLeast(0f)
+                hasOverflow = overflow > 0f
                 val target = when {
                     overflow <= 0f -> 0f
                     karaoke -> (probe.headX - viewport.floatValue * SweepKeepFraction).coerceIn(0f, overflow)
@@ -529,20 +488,35 @@ private fun TickerLine(
                 if (kotlin.math.abs(value - target) < 0.05f && kotlin.math.abs(velocity) < 1f) {
                     value = target
                     velocity = 0f
+                    settled = true
                 }
                 if (value != scroll.floatValue) scroll.floatValue = value
                 morph.cardLyricScroll = value
             }
+            // rest when a short line doesn't overflow or playback is paused and settled instead of waking at 120 hz
+            if (settled && !hasOverflow) {
+                lastMs = -1L
+                snapshotFlow { viewport.floatValue > 0f && probe.textWidth > viewport.floatValue }.first { it }
+            } else if (settled && playingState?.value == false) {
+                lastMs = -1L
+                val width = viewport.floatValue
+                val textWidth = probe.textWidth
+                val resized = snapshotFlow { viewport.floatValue != width || probe.textWidth != textWidth }
+                if ((positionProvider as? PlaybackClock)?.awaitIfPaused(resized) != true) kotlinx.coroutines.delay(180L)
+            }
         }
     }
 
+    val fadeCache = remember { TickerFadeCache() }
     Box(
         contentAlignment = Alignment.CenterStart,
         modifier = Modifier
             .fillMaxSize()
             .onSizeChanged { viewport.floatValue = it.width.toFloat() }
             .clipToBounds()
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .graphicsLayer {
+                compositingStrategy = if (probe.textWidth > size.width) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+            }
             .drawWithContent {
                 drawContent()
                 // Fade only the edge the line actually runs past, and only as far as it does.
@@ -553,12 +527,7 @@ private fun TickerLine(
                 val right = ((overflow - scroll.floatValue) / fade).coerceIn(0f, 1f)
                 val edge = (fade / size.width).coerceIn(0f, 0.5f)
                 drawRect(
-                    brush = Brush.horizontalGradient(
-                        0f to Color.Black.copy(alpha = 1f - left),
-                        edge to Color.Black,
-                        1f - edge to Color.Black,
-                        1f to Color.Black.copy(alpha = 1f - right),
-                    ),
+                    brush = fadeCache.brush(left, right, edge),
                     blendMode = BlendMode.DstIn,
                 )
             },
@@ -602,5 +571,34 @@ private fun TickerLine(
                 )
             }
         }
+    }
+}
+
+// caches the horizontal edge fade brush so scrolling tickers skip per frame gradient allocations
+private class TickerFadeCache {
+    private var lastLeft = Float.NaN
+    private var lastRight = Float.NaN
+    private var lastEdge = Float.NaN
+    private var cached: Brush? = null
+
+    fun brush(left: Float, right: Float, edge: Float): Brush {
+        val prev = cached
+        if (
+            prev != null &&
+            kotlin.math.abs(left - lastLeft) < 0.005f &&
+            kotlin.math.abs(right - lastRight) < 0.005f &&
+            kotlin.math.abs(edge - lastEdge) < 0.005f
+        ) {
+            return prev
+        }
+        lastLeft = left
+        lastRight = right
+        lastEdge = edge
+        return Brush.horizontalGradient(
+            0f to Color.Black.copy(alpha = 1f - left),
+            edge to Color.Black,
+            1f - edge to Color.Black,
+            1f to Color.Black.copy(alpha = 1f - right),
+        ).also { cached = it }
     }
 }

@@ -2,8 +2,13 @@
 
 package com.mochyy.mochymusic.ui.menu
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -17,16 +22,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.mochyy.mochymusic.LocalDatabase
 import com.mochyy.mochymusic.R
@@ -40,17 +51,11 @@ import com.mochyy.mochymusic.ui.component.SheetActionCard
 import com.mochyy.mochymusic.ui.component.SheetActionCardRow
 import com.mochyy.mochymusic.ui.component.SheetDownloadCard
 import com.mochyy.mochymusic.ui.component.SheetSearchLauncher
+import com.mochyy.mochymusic.ui.component.TopToaster
+import com.mochyy.mochymusic.ui.theme.CircleShape
 import kotlinx.coroutines.launch
 
-/**
- * The menu behind a playlist screen's "more" button, laid out as in the mock: a search that opens
- * the screen's own song search, Download and Edit playlist as two cards (with Re-sync as a third
- * for a playlist imported from a service), then Play next, Sort by, Edit order and Add to
- * playlist - and the rest of the options as they were.
- *
- * Sort by and Edit order are the screen's sort dialog and its lock on reordering; they used to be
- * "Sort order" and "Lock/Unlock editing" further down the list.
- */
+// the menu behind a playlist screen's more button laid out as in the mock, a search that opens the screen's own song search, download and edit playlist as two cards with re-sync as a third for imported playlists, then play next, sort by, edit order and add to playlist
 @Composable
 fun LocalPlaylistMenu(
     playlist: Playlist,
@@ -68,18 +73,43 @@ fun LocalPlaylistMenu(
     onShowSortDialog: () -> Unit = {},
     onSearch: () -> Unit = {},
     onPlayNext: () -> Unit = {},
+    /** Mix It DJ transition customization for this playlist */
+    mixItEnabled: Boolean = false,
+    mixItCustomCount: Int = 0,
+    mixItFallbackLabel: String = "CrossMix",
+    onMixIt: (() -> Unit)? = null,
     /** Lets Re-sync open a service's sign-in page; without it, it can only run the ones that need none. */
     navController: NavController? = null,
+    // opens the review of songs that are in here more than once
+    onRemoveDuplicates: (() -> Unit)? = null,
+    // invites friends to add songs; null where the playlist can't be shared, like a youtube one or someone else's copy
+    onCollaborate: (() -> Unit)? = null,
+    /** for a playlist shared on mochy's server: the label (stop sharing, leave, stop following) and what it does */
+    stopSharingLabel: Int? = null,
+    onStopSharing: (() -> Unit)? = null,
 ) {
+    val database = LocalDatabase.current
     val isYouTubePlaylist = playlist.playlist.browseId != null
+    val imported by remember(database, playlist.id) { database.importedPlaylist(playlist.id) }.collectAsState(initial = null)
+    val (sharedPlaylists, canCreateMochyLink) = rememberPlaylistLinkDeps()
+    val mochyUrl = playlist.playlist.remoteId?.let { com.mochyy.mochymusic.social.SharedPlaylists.webUrl(it) }
+    val ytUrl = remember(playlist.playlist.browseId, imported) { youtubePlaylistUrl(playlist.playlist.browseId, imported) }
+    val externalUrl = remember(imported) { externalPlaylistUrl(imported) }
+    val shareUrl = mochyUrl ?: ytUrl ?: externalUrl
     val resync = rememberPlaylistResync(playlist.id, playlist.playlist.browseId, navController, onDismiss)
+    val profileShare = com.mochyy.mochymusic.ui.screens.social.rememberLocalPlaylistProfileShare(
+        playlistId = playlist.id,
+        browseId = playlist.playlist.browseId,
+        remoteId = playlist.playlist.remoteId,
+        title = playlist.playlist.name,
+        cover = playlist.playlist.thumbnailUrl ?: songs.firstOrNull()?.song?.song?.thumbnailUrl,
+    )
     var showAddToPlaylist by remember { mutableStateOf(false) }
     val topSong = remember(songs) {
         songs.minWithOrNull(compareBy({ it.map.position }, { it.map.id }))?.song
     }
 
-    // Adds every song of this playlist to another one. Opens over this menu, which comes back
-    // forward behind it.
+    // adds every song of this playlist to another one, opens over this menu which comes back forward behind it
     AddToPlaylistDialog(
         isVisible = showAddToPlaylist,
         onGetSong = { songs.map { it.song.id } },
@@ -91,13 +121,12 @@ fun LocalPlaylistMenu(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            // The sheet only caps its height; a short screen or a large font scrolls instead of
-            // cutting the last options off.
+            // the sheet only caps its height so a short screen or a large font scrolls instead of cutting the last options off
             .verticalScroll(rememberScrollState())
             .padding(bottom = 8.dp + WindowInsets.systemBars.asPaddingValues().calculateBottomPadding()),
     ) {
         SheetSearchLauncher(
-            placeholder = "Search any song on playlist",
+            placeholder = stringResource(R.string.pc_search_playlist_songs),
             onClick = {
                 onDismiss()
                 onSearch()
@@ -123,7 +152,7 @@ fun LocalPlaylistMenu(
             // Over this menu rather than closing it: Done comes back here.
             SheetActionCard(
                 icon = R.drawable.edit,
-                title = "Edit playlist",
+                title = stringResource(R.string.edit_playlist),
                 onClick = onEdit,
                 modifier = Modifier.weight(1f),
             )
@@ -145,8 +174,54 @@ fun LocalPlaylistMenu(
 
         Material3MenuGroup(
             items = listOfNotNull(
+                if (onMixIt != null) {
+                    val gold = Color(0xFFF5D64B)
+                    Material3MenuItemData(
+                        title = { Text(stringResource(R.string.mixit_title)) },
+                        description = {
+                            Text(
+                                when {
+                                    songs.size < 2 -> stringResource(R.string.mixit_need_two_songs)
+                                    mixItEnabled && mixItCustomCount > 0 -> stringResource(R.string.mixit_menu_active_desc, mixItCustomCount)
+                                    mixItEnabled -> stringResource(R.string.mixit_menu_active_default_desc, mixItFallbackLabel)
+                                    else -> stringResource(R.string.mixit_menu_desc)
+                                }
+                            )
+                        },
+                        icon = {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mix_it),
+                                contentDescription = null,
+                                tint = gold,
+                            )
+                        },
+                        trailingContent = {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (mixItEnabled) gold.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.08f))
+                                    .border(1.dp, if (mixItEnabled) gold else gold.copy(alpha = 0.5f), CircleShape)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = if (mixItEnabled) "ON" else stringResource(R.string.mixit_beta),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = gold,
+                                )
+                            }
+                        },
+                        onClick = if (songs.size >= 2) {
+                            {
+                                onDismiss()
+                                onMixIt()
+                            }
+                        } else null,
+                    )
+                } else null,
                 Material3MenuItemData(
-                    title = { Text("Play next") },
+                    title = { Text(stringResource(R.string.play_next)) },
                     icon = {
                         Icon(
                             painter = painterResource(R.drawable.playlist_play),
@@ -161,7 +236,7 @@ fun LocalPlaylistMenu(
                     } else null,
                 ),
                 Material3MenuItemData(
-                    title = { Text("Sort by") },
+                    title = { Text(stringResource(R.string.menu_sort_by)) },
                     icon = {
                         Icon(
                             painter = painterResource(R.drawable.drag_handle),
@@ -175,7 +250,7 @@ fun LocalPlaylistMenu(
                 ),
                 if (playlist.playlist.isEditable) {
                     Material3MenuItemData(
-                        title = { Text(if (locked) "Edit order" else "Lock order") },
+                        title = { Text(stringResource(if (locked) R.string.pc_mode_edit_order else R.string.pc_lock_order)) },
                         icon = {
                             Icon(
                                 painter = painterResource(if (locked) R.drawable.lock_open else R.drawable.lock),
@@ -189,7 +264,7 @@ fun LocalPlaylistMenu(
                     )
                 } else null,
                 Material3MenuItemData(
-                    title = { Text("Add to playlist") },
+                    title = { Text(stringResource(R.string.add_to_playlist)) },
                     icon = {
                         Icon(
                             painter = painterResource(R.drawable.playlist_add),
@@ -200,6 +275,19 @@ fun LocalPlaylistMenu(
                         { showAddToPlaylist = true }
                     } else null,
                 ),
+                if (onRemoveDuplicates != null && playlist.playlist.isEditable) {
+                    Material3MenuItemData(
+                        title = { Text(stringResource(R.string.playlist_menu_duplicates)) },
+                        description = { Text(stringResource(R.string.playlist_menu_duplicates_desc)) },
+                        icon = {
+                            Icon(
+                                painter = painterResource(R.drawable.content_copy),
+                                contentDescription = null
+                            )
+                        },
+                        onClick = if (songs.size >= 2) onRemoveDuplicates else null,
+                    )
+                } else null,
             )
         )
 
@@ -243,6 +331,57 @@ fun LocalPlaylistMenu(
                     )
                 )
 
+                profileShare?.let { add(com.mochyy.mochymusic.ui.screens.social.profileShareItem(it, onDismiss)) }
+
+                if (onCollaborate != null) {
+                    add(
+                        Material3MenuItemData(
+                            title = { Text(stringResource(R.string.playlist_collaborate)) },
+                            icon = { Icon(painter = painterResource(R.drawable.group_add), contentDescription = null) },
+                            onClick = onCollaborate,
+                        )
+                    )
+                }
+
+                if (playlist.playlist.remoteId != null || canCreateMochyLink) {
+                    add(
+                        copyMochyPlaylistLinkItem(
+                            context = context,
+                            title = playlist.playlist.name,
+                            existingRemoteId = playlist.playlist.remoteId,
+                            onCreateLink = { done -> sharedPlaylists.shareLinkSoon(playlist.id, done) },
+                            onDismiss = onDismiss,
+                        )
+                    )
+                }
+
+                if (ytUrl != null) {
+                    add(
+                        copyYouTubePlaylistLinkItem(
+                            context = context,
+                            title = playlist.playlist.name,
+                            ytUrl = ytUrl,
+                            onDismiss = onDismiss,
+                        )
+                    )
+                } else if (externalUrl != null) {
+                    add(
+                        Material3MenuItemData(
+                            title = { Text(stringResource(R.string.copy_link)) },
+                            icon = {
+                                Icon(
+                                    painter = painterResource(R.drawable.link),
+                                    contentDescription = null
+                                )
+                            },
+                            onClick = {
+                                copyPlaylistLink(context, playlist.playlist.name, externalUrl, R.string.link_copied)
+                                onDismiss()
+                            }
+                        )
+                    )
+                }
+
                 add(
                     Material3MenuItemData(
                         title = { Text(stringResource(R.string.share)) },
@@ -254,10 +393,9 @@ fun LocalPlaylistMenu(
                             )
                         },
                         onClick = {
-                            val shareText = if (isYouTubePlaylist) {
-                                "https://music.youtube.com/playlist?list=${playlist.playlist.browseId}"
-                            } else {
-                                songs.joinToString("\n") { it.song.song.title }
+                            val shareText = shareUrl ?: songs.joinToString("\n") { item ->
+                                val artists = item.song.artists.joinToString(", ") { it.name }
+                                if (artists.isNotBlank()) "${item.song.song.title} - $artists" else item.song.song.title
                             }
                             val sendIntent: Intent = Intent().apply {
                                 action = Intent.ACTION_SEND
@@ -270,6 +408,19 @@ fun LocalPlaylistMenu(
                         }
                     )
                 )
+
+                if (stopSharingLabel != null && onStopSharing != null) {
+                    add(
+                        Material3MenuItemData(
+                            title = { Text(stringResource(stopSharingLabel)) },
+                            icon = { Icon(painter = painterResource(R.drawable.close), contentDescription = null) },
+                            onClick = {
+                                onStopSharing()
+                                onDismiss()
+                            },
+                        )
+                    )
+                }
 
                 add(
                     Material3MenuItemData(
@@ -320,11 +471,7 @@ fun CachePlaylistMenu(
     onDismiss: () -> Unit
 ) = QueueAndDownloadCards(downloadState, onQueue, onDownload, onDismiss)
 
-/**
- * The menu of a playlist the app makes for you (auto, top, cache). Queueing it up and saving it
- * offline are the two things it offers, so both are big cards; with [onSearch], a search for its
- * songs leads, as on a playlist's menu.
- */
+// the menu of a playlist the app makes for you like auto, top and cache, queueing it up and saving it offline are the two things it offers so both are big cards, and with on search a search for its songs leads
 @Composable
 private fun QueueAndDownloadCards(
     downloadState: Int,
@@ -337,7 +484,7 @@ private fun QueueAndDownloadCards(
     val bottom = 8.dp + WindowInsets.systemBars.asPaddingValues().calculateBottomPadding()
     if (onSearch != null) {
         SheetSearchLauncher(
-            placeholder = "Search any song here",
+            placeholder = stringResource(R.string.pc_search_songs_here),
             onClick = {
                 onDismiss()
                 onSearch()

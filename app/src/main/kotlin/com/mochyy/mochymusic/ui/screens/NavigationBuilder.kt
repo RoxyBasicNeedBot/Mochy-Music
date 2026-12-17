@@ -4,11 +4,13 @@ package com.mochyy.mochymusic.ui.screens
 
 import android.app.Activity
 import android.content.Intent
-import android.media.MediaMetadataRetriever
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import com.mochyy.mochymusic.db.entities.FormatEntity
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -17,6 +19,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,8 +45,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
@@ -53,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -74,6 +77,8 @@ import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.composable as navigationComposable
 import androidx.navigation.compose.dialog
+import com.mochyy.mochymusic.ui.theme.CircleShape
+import com.mochyy.mochymusic.ui.theme.RoundedCornerShape
 import com.mochyy.mochymusic.ui.utils.motionEnter
 import com.mochyy.mochymusic.ui.utils.motionExit
 import androidx.navigation.navArgument
@@ -90,8 +95,11 @@ import com.mochyy.mochymusic.ui.component.ContainerCloseEasing
 import com.mochyy.mochymusic.ui.component.ContainerCloseMillis
 import com.mochyy.mochymusic.ui.component.ContainerOpenDamping
 import com.mochyy.mochymusic.ui.component.ContainerOpenStiffness
+import com.mochyy.mochymusic.ui.component.LocalMenuState
 import com.mochyy.mochymusic.ui.component.LocalNavAnimatedContentScope
+import com.mochyy.mochymusic.ui.screens.together.showListenTogetherSheet
 import com.mochyy.mochymusic.ui.component.NavigationTitle
+import com.mochyy.mochymusic.ui.component.containerTransformTarget
 import com.mochyy.mochymusic.ui.screens.artist.ArtistAlbumsScreen
 import com.mochyy.mochymusic.ui.screens.artist.ArtistItemsScreen
 import com.mochyy.mochymusic.ui.screens.artist.ArtistScreen
@@ -118,12 +126,24 @@ import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
 import java.util.UUID
 
-private val CoverRoutes = listOf("album/", "local_playlist/", "online_playlist/", "auto_playlist/")
+private val CoverRoutes = listOf("album/", "local_playlist/", "online_playlist/", "auto_playlist/", "module_store/")
 
 private fun String?.opensFromCover(): Boolean = this != null && CoverRoutes.any { startsWith(it) }
 
-// Home moves on the card's clocks: the open spring going out, the close ease coming back. the
-// tiny threshold keeps the spring from snapping the last 1% of the scale at the end.
+// smooth decelerating fallback when closing a detail page that has no matching card to shrink back into
+private val CoverFallbackCloseEasing = androidx.compose.animation.core.CubicBezierEasing(0.22f, 0f, 0f, 1f)
+
+private fun coverFallbackEnter(): EnterTransition =
+    scaleIn(HomeRecedeSpring, initialScale = 0.72f, transformOrigin = TransformOrigin(0.5f, 0.22f))
+
+private fun coverFallbackPopExit(): ExitTransition =
+    scaleOut(
+        animationSpec = tween(340, easing = CoverFallbackCloseEasing),
+        targetScale = 0f,
+        transformOrigin = TransformOrigin(0.5f, 0.22f),
+    )
+
+// home moves on the card's clocks, the open spring going out and the close ease coming back, the tiny threshold keeps the spring from snapping the last 1% of the scale at the end
 private val HomeRecedeSpring = spring(
     dampingRatio = ContainerOpenDamping,
     stiffness = ContainerOpenStiffness,
@@ -131,27 +151,84 @@ private val HomeRecedeSpring = spring(
 )
 private val HomeReturnEase = tween<Float>(ContainerCloseMillis, easing = ContainerCloseEasing)
 
-/** Library screens recede like Home when a cover opens from them, and come back on the same clock. */
-private fun libraryExitTo(route: String?): androidx.compose.animation.ExitTransition? =
-    if (route.opensFromCover()) {
-        scaleOut(HomeRecedeSpring, targetScale = 0.92f) + fadeOut(HomeRecedeSpring, targetAlpha = 0.45f)
+// track the page behind each card separately during nested navigation
+private object CoverRecedeDimRegistry {
+    private val states = HashMap<String, androidx.compose.runtime.MutableState<Boolean>>()
+
+    fun stateFor(entryId: String): androidx.compose.runtime.MutableState<Boolean> =
+        states.getOrPut(entryId) { mutableStateOf(false) }
+
+    fun mark(entryId: String) {
+        stateFor(entryId).value = true
+    }
+
+    fun clear(entryId: String) {
+        states[entryId]?.value = false
+    }
+
+    fun release(entryId: String, state: androidx.compose.runtime.MutableState<Boolean>) {
+        if (states[entryId] === state) states.remove(entryId)
+    }
+}
+
+// maps a cover destination entry to its shared transform key so we can skip redundant nav fades when a card morphs directly
+private fun coverEntryTransformKey(entry: androidx.navigation.NavBackStackEntry): String? {
+    val route = entry.destination.route ?: return null
+    val args = entry.arguments ?: return null
+    return when {
+        route.startsWith("module_store/") -> args.getString("post")?.let { com.mochyy.mochymusic.ui.screens.settings.modules.moduleTransitionKey(it) }
+        route.startsWith("album/") -> args.getString("albumId")?.let { "album-$it" }
+        route.startsWith("local_playlist/") -> args.getString("playlistId")?.let { "playlist-$it" }
+        route.startsWith("online_playlist/") -> args.getString("playlistId")?.let { "playlist-$it" }
+        route.startsWith("auto_playlist/") -> args.getString("playlist")?.let { "playlist-$it" }
+        else -> null
+    }
+}
+
+private val CoverEnter: NavEnter = {
+    val key = coverEntryTransformKey(targetState)
+    if (com.mochyy.mochymusic.ui.component.prepareContainerTransformEnter(key, initialState.id, targetState.id)) {
+        EnterTransition.None
     } else {
+        coverFallbackEnter()
+    }
+}
+
+private val CoverPopExit: NavExit = {
+    val key = coverEntryTransformKey(initialState)
+    if (com.mochyy.mochymusic.ui.component.hasContainerTransformTarget(key, targetState.id)) {
+        ExitTransition.None
+    } else {
+        coverFallbackPopExit()
+    }
+}
+
+private fun libraryExitTo(
+    entryId: String,
+    route: String?,
+): androidx.compose.animation.ExitTransition? =
+    if (route.opensFromCover()) {
+        CoverRecedeDimRegistry.mark(entryId)
+        scaleOut(HomeRecedeSpring, targetScale = 0.92f)
+    } else {
+        CoverRecedeDimRegistry.clear(entryId)
         null
     }
 
-/** coming back from a cover page: the same clock as Home; anything else keeps the default */
-private fun coverReturnFrom(route: String?): androidx.compose.animation.EnterTransition? =
+// coming back from a cover page on the same clock as home without an offscreen alpha layer
+private fun coverReturnFrom(
+    entryId: String,
+    route: String?,
+): androidx.compose.animation.EnterTransition? =
     if (route.opensFromCover()) {
-        scaleIn(HomeReturnEase, initialScale = 0.92f) + fadeIn(HomeReturnEase, initialAlpha = 0.45f)
+        CoverRecedeDimRegistry.mark(entryId)
+        scaleIn(HomeReturnEase, initialScale = 0.92f)
     } else {
+        CoverRecedeDimRegistry.clear(entryId)
         null
     }
 
-/**
- * a screen an album or playlist can be opened from (the Library's pages, Search, an artist,
- * Home's section pages): it hands its transition scope to its covers, so the page grows out of
- * the one tapped, and it sinks back while the page is open, exactly as Home does
- */
+// a screen an album or playlist can be opened from, like the library's pages, search, an artist or home's section pages, it hands its transition scope to its covers so the page grows out of the tapped one and sinks back while the page is open like home does
 private fun NavGraphBuilder.coverSourceComposable(
     route: String,
     arguments: List<androidx.navigation.NamedNavArgument> = emptyList(),
@@ -159,32 +236,146 @@ private fun NavGraphBuilder.coverSourceComposable(
 ) = composable(
     route = route,
     arguments = arguments,
-    exitTransition = { libraryExitTo(targetState.destination.route) },
-    popEnterTransition = { coverReturnFrom(initialState.destination.route) },
+    exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) },
+    popEnterTransition = { coverReturnFrom(targetState.id, initialState.destination.route) },
 ) { entry ->
     CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
         content(entry)
     }
 }
 
-private fun libraryReturnFrom(route: String?): androidx.compose.animation.EnterTransition =
+private fun resolvedSettingsGridRoute(entry: androidx.navigation.NavBackStackEntry): String? {
+    val route = entry.destination.route ?: return null
+    if (route == com.mochyy.mochymusic.ui.screens.settings.modules.ModulePageRoutePattern) {
+        val id = entry.arguments?.getString("id") ?: return null
+        val page = entry.arguments?.getString("page") ?: return null
+        return com.mochyy.mochymusic.ui.screens.settings.modules.modulePageRoute(id, page)
+    }
+    return route
+}
+
+// a settings page that expands out of its grid card when opened from the Settings grid redesign, while keeping normal transitions from list view, search, recommendations, or nested links
+private fun NavGraphBuilder.settingsGridComposable(
+    route: String,
+    arguments: List<androidx.navigation.NamedNavArgument> = emptyList(),
+    exitTransition: NavExit? = null,
+    popEnterTransition: NavEnter? = null,
+    content: @Composable androidx.compose.animation.AnimatedContentScope.(androidx.navigation.NavBackStackEntry) -> Unit,
+) = composable(
+    route = route,
+    arguments = arguments,
+    enterTransition = {
+        val fromGrid = initialState.destination.route == com.mochyy.mochymusic.ui.screens.settings.SettingsListRoute &&
+            com.mochyy.mochymusic.ui.screens.settings.SettingsGridTransition.claimForEntry(
+                targetState,
+                resolvedSettingsGridRoute(targetState),
+            )
+        if (!fromGrid) {
+            null
+        } else {
+            val key = com.mochyy.mochymusic.ui.screens.settings.SettingsGridTransition.keyForEntry(targetState.id)
+            if (com.mochyy.mochymusic.ui.component.prepareContainerTransformEnter(key, initialState.id, targetState.id)) {
+                EnterTransition.None
+            } else {
+                coverFallbackEnter()
+            }
+        }
+    },
+    exitTransition = exitTransition,
+    popEnterTransition = popEnterTransition,
+    popExitTransition = {
+        val toSettingsGrid = targetState.destination.route == com.mochyy.mochymusic.ui.screens.settings.SettingsListRoute &&
+            com.mochyy.mochymusic.ui.screens.settings.SettingsGridTransition.keyForEntry(initialState.id) != null
+        if (toSettingsGrid) {
+            val key = com.mochyy.mochymusic.ui.screens.settings.SettingsGridTransition.keyForEntry(initialState.id)
+            if (com.mochyy.mochymusic.ui.component.hasContainerTransformTarget(key, targetState.id)) {
+                ExitTransition.None
+            } else {
+                coverFallbackPopExit()
+            }
+        } else {
+            null
+        }
+    },
+) { entry ->
+    val resolved = resolvedSettingsGridRoute(entry)
+    val gridTransformKey = remember(entry.id, resolved) {
+        com.mochyy.mochymusic.ui.screens.settings.SettingsGridTransition.claimForEntry(entry, resolved)
+        com.mochyy.mochymusic.ui.screens.settings.SettingsGridTransition.keyForEntry(entry.id)
+    }
+    val customBg = com.mochyy.mochymusic.modules.skin.ActiveSkin.appBackground?.let { bg ->
+        bg.background.screens.isEmpty() || route in bg.background.screens || "settings" in bg.background.screens
+    } == true
+    CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
+        if (gridTransformKey != null) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .containerTransformTarget(
+                        key = gridTransformKey,
+                        sourceCornerRadius = com.mochyy.mochymusic.ui.screens.settings.SettingsGridCardCornerRadius,
+                        requireSource = true,
+                    )
+                    .background(if (customBg) androidx.compose.ui.graphics.Color.Transparent else androidx.compose.ui.graphics.Color.Black),
+            ) {
+                content(entry)
+            }
+        } else {
+            content(entry)
+        }
+    }
+}
+
+private fun libraryReturnFrom(
+    entryId: String,
+    route: String?,
+): androidx.compose.animation.EnterTransition =
     if (route.opensFromCover()) {
-        scaleIn(HomeReturnEase, initialScale = 0.92f) + fadeIn(HomeReturnEase, initialAlpha = 0.45f)
+        CoverRecedeDimRegistry.mark(entryId)
+        scaleIn(HomeReturnEase, initialScale = 0.92f)
     } else {
+        CoverRecedeDimRegistry.clear(entryId)
         fadeIn(tween(150))
     }
+
+// keep page content in one slot while the background blurs and dims on the same clock as its scale
+@Composable
+private fun CoverRecedeDimBox(
+    entryId: String,
+    scope: androidx.compose.animation.AnimatedContentScope,
+    content: @Composable () -> Unit,
+) {
+    val activeState = remember(entryId) { CoverRecedeDimRegistry.stateFor(entryId) }
+    DisposableEffect(entryId, activeState) {
+        onDispose { CoverRecedeDimRegistry.release(entryId, activeState) }
+    }
+    val progress = if (activeState.value) {
+        scope.transition.animateFloat(
+            transitionSpec = {
+                if (targetState == EnterExitState.PostExit) HomeRecedeSpring else HomeReturnEase
+            },
+            label = "coverRecede",
+        ) { state -> if (state == EnterExitState.Visible) 0f else 1f }
+    } else null
+    Box(Modifier.fillMaxSize()) {
+        val moving = progress != null && scope.transition.currentState != scope.transition.targetState
+        com.mochyy.mochymusic.ui.component.RecedingPage(if (moving) progress else null, content)
+        if (progress != null) {
+            val dimTint = com.mochyy.mochymusic.ui.theme.LookTheme.background ?: Color.Black
+            Box(Modifier.fillMaxSize().drawBehind {
+                val a = progress.value.coerceIn(0f, 1f) * 0.55f
+                if (a > 0.001f) drawRect(dimTint.copy(alpha = a))
+            })
+        }
+    }
+}
 
 private typealias NavEnter =
     androidx.compose.animation.AnimatedContentTransitionScope<androidx.navigation.NavBackStackEntry>.() -> androidx.compose.animation.EnterTransition?
 private typealias NavExit =
     androidx.compose.animation.AnimatedContentTransitionScope<androidx.navigation.NavBackStackEntry>.() -> androidx.compose.animation.ExitTransition?
 
-/**
- * Every page of this graph goes through here rather than straight to navigation's composable(), so
- * its own transitions answer Settings > Appearance > Animation (#10): off, the page swaps in place.
- * Same parameters and defaults as navigation's (a pop transition falls back to the push one, and a
- * transition that isn't given, or gives null, falls back to the NavHost's).
- */
+// every page of this graph goes through here instead of straight to the composable so its own transitions answer settings appearance animation, off means the page swaps in place, with the same defaults as navigation's
 private fun NavGraphBuilder.composable(
     route: String,
     arguments: List<androidx.navigation.NamedNavArgument> = emptyList(),
@@ -200,7 +391,18 @@ private fun NavGraphBuilder.composable(
     exitTransition = { motionExit { exitTransition?.invoke(this) } },
     popEnterTransition = { motionEnter { popEnterTransition?.invoke(this) } },
     popExitTransition = { motionExit { popExitTransition?.invoke(this) } },
-    content = content,
+    // a module's page can stand in for any page here, every route at once (ModuleTakeover)
+    content = { entry ->
+        val scope = this
+        com.mochyy.mochymusic.ui.theme.DetailAccentHost(entry, scope) {
+            // a module's page standing in here skips the route's own content, so it gets the page's animation scope from here and its covers can grow into pages
+            CompositionLocalProvider(com.mochyy.mochymusic.ui.component.LocalNavAnimatedContentScope provides scope) {
+                CoverRecedeDimBox(entry.id, scope) {
+                    com.mochyy.mochymusic.ui.screens.settings.modules.ModuleTakeover(route, entry) { scope.content(entry) }
+                }
+            }
+        }
+    },
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -212,19 +414,22 @@ fun NavGraphBuilder.navigationBuilder(
 ) {
     composable(
         route = Screens.Home.route,
-        // opening a cover: Home sinks back and dims while the card grows toward you, then comes
-        // forward again on the way back, in step with the card so a back swipe scrubs both
+        // opening a cover, home sinks back and dims while the card grows toward you then comes forward again on the way back in step with the card so a back swipe scrubs both
         exitTransition = {
             if (targetState.destination.route.opensFromCover()) {
-                scaleOut(HomeRecedeSpring, targetScale = 0.92f) + fadeOut(HomeRecedeSpring, targetAlpha = 0.45f)
+                CoverRecedeDimRegistry.mark(initialState.id)
+                scaleOut(HomeRecedeSpring, targetScale = 0.92f)
             } else {
+                CoverRecedeDimRegistry.clear(initialState.id)
                 null
             }
         },
         popEnterTransition = {
             if (initialState.destination.route.opensFromCover()) {
-                scaleIn(HomeReturnEase, initialScale = 0.92f) + fadeIn(HomeReturnEase, initialAlpha = 0.45f)
+                CoverRecedeDimRegistry.mark(targetState.id)
+                scaleIn(HomeReturnEase, initialScale = 0.92f)
             } else {
+                CoverRecedeDimRegistry.clear(targetState.id)
                 fadeIn(tween(150))
             }
         },
@@ -245,7 +450,10 @@ fun NavGraphBuilder.navigationBuilder(
     ) { backStackEntry ->
         val sectionId = backStackEntry.arguments?.getString("sectionId") ?: return@coverSourceComposable
 
-        val homeViewModel: HomeViewModel = hiltViewModel(navController.getBackStackEntry(Screens.Home.route))
+        val homeEntry = remember(backStackEntry) {
+            runCatching { navController.getBackStackEntry(Screens.Home.route) }.getOrNull()
+        }
+        val homeViewModel: HomeViewModel = if (homeEntry != null) hiltViewModel(homeEntry) else hiltViewModel()
         SectionDetailScreen(
             navController = navController,
             sectionId = sectionId,
@@ -284,8 +492,8 @@ fun NavGraphBuilder.navigationBuilder(
     composable(
         route = "library",
         // a playlist opening from its cover: the Library sinks back while it grows, as Home does
-        exitTransition = { libraryExitTo(targetState.destination.route) },
-        popEnterTransition = { libraryReturnFrom(initialState.destination.route) },
+        exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) },
+        popEnterTransition = { libraryReturnFrom(targetState.id, initialState.destination.route) },
     ) {
         val pureBlackEnabled by rememberPreference(PureBlackKey, defaultValue = false)
         val useDarkTheme = ForceDarkTheme
@@ -303,8 +511,8 @@ fun NavGraphBuilder.navigationBuilder(
 
     composable(
         route = "library/playlists",
-        exitTransition = { libraryExitTo(targetState.destination.route) },
-        popEnterTransition = { libraryReturnFrom(initialState.destination.route) },
+        exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) },
+        popEnterTransition = { libraryReturnFrom(targetState.id, initialState.destination.route) },
     ) {
         // the scope a playlist's cover needs to grow into its page, as on Home
         CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
@@ -316,8 +524,15 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.library.LibraryRecentlyAddedScreen(navController = navController)
     }
 
-    // The Library's Local and Cached tabs open these: the same pages again, counting only that
-    // tab's songs. "library/local/albums", "library/cached/albums" and so on.
+    // one genre from the Library's Genres tab: the songs on the phone tagged with it
+    coverSourceComposable(
+        route = "local_genre/{name}",
+        arguments = listOf(navArgument("name") { type = NavType.StringType }),
+    ) {
+        com.mochyy.mochymusic.ui.screens.library.LibraryGenreScreen(navController = navController)
+    }
+
+    // the library's local and cached tabs open these, the same pages again counting only that tab's songs
     com.mochyy.mochymusic.viewmodels.LibraryShelfKind.entries.forEach { shelf ->
         coverSourceComposable("library/${shelf.key}/added") {
             com.mochyy.mochymusic.ui.screens.library.LibraryRecentlyAddedScreen(navController = navController, shelf = shelf)
@@ -333,13 +548,31 @@ fun NavGraphBuilder.navigationBuilder(
 
         composable(
             route = "library/${shelf.key}/playlists",
-            exitTransition = { libraryExitTo(targetState.destination.route) },
-            popEnterTransition = { libraryReturnFrom(initialState.destination.route) },
+            exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) },
+            popEnterTransition = { libraryReturnFrom(targetState.id, initialState.destination.route) },
         ) {
             CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
                 com.mochyy.mochymusic.ui.screens.library.LibraryPlaylistsScreen(navController = navController, shelf = shelf)
             }
         }
+    }
+
+    // one folder of the local tab, the path rides as a query so the folder of files with no known place opens too
+    coverSourceComposable(
+        route = com.mochyy.mochymusic.ui.screens.library.LocalFolderRoutePattern,
+        arguments = listOf(
+            navArgument("path") {
+                type = NavType.StringType
+                defaultValue = ""
+            },
+        ),
+    ) {
+        com.mochyy.mochymusic.ui.screens.library.LocalFolderScreen(navController = navController)
+    }
+
+    // manage folders on the local tab, built from the settings rows
+    settingsGridComposable(com.mochyy.mochymusic.ui.screens.library.MusicFoldersRoute) {
+        com.mochyy.mochymusic.ui.screens.library.MusicFoldersScreen(navController = navController)
     }
 
     // Everything one service brought in, whatever playlist it went into: Imported from Spotify.
@@ -354,8 +587,8 @@ fun NavGraphBuilder.navigationBuilder(
     composable(
         route = "library/imported/{source}/playlists",
         arguments = listOf(navArgument("source") { type = NavType.StringType }),
-        exitTransition = { libraryExitTo(targetState.destination.route) },
-        popEnterTransition = { libraryReturnFrom(initialState.destination.route) },
+        exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) },
+        popEnterTransition = { libraryReturnFrom(targetState.id, initialState.destination.route) },
     ) { entry ->
         CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
             com.mochyy.mochymusic.ui.screens.library.LibraryPlaylistsScreen(
@@ -392,26 +625,144 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.settings.PlaybackDiagnosticsScreen(navController = navController)
     }
 
-    composable(com.mochyy.mochymusic.ui.screens.settings.SettingsListRoute) {
+    composable(
+        route = com.mochyy.mochymusic.ui.screens.settings.SettingsListRoute,
+        // in Grid view, opening a category card sinks settings back and dims it just like Home when opening an album/playlist; list view keeps normal navigation
+        exitTransition = {
+            if (com.mochyy.mochymusic.ui.screens.settings.SettingsGridTransition.claimForEntry(targetState, resolvedSettingsGridRoute(targetState))) {
+                CoverRecedeDimRegistry.mark(initialState.id)
+                scaleOut(HomeRecedeSpring, targetScale = 0.92f)
+            } else {
+                CoverRecedeDimRegistry.clear(initialState.id)
+                null
+            }
+        },
+        popEnterTransition = {
+            if (com.mochyy.mochymusic.ui.screens.settings.SettingsGridTransition.keyForEntry(initialState.id) != null) {
+                CoverRecedeDimRegistry.mark(targetState.id)
+                scaleIn(HomeReturnEase, initialScale = 0.92f)
+            } else {
+                CoverRecedeDimRegistry.clear(targetState.id)
+                null
+            }
+        },
+    ) {
         // on a wide screen the list itself stays at the left (MainActivity), so this side waits for a pick
         if (com.mochyy.mochymusic.ui.utils.isWideLayout()) {
             com.mochyy.mochymusic.ui.screens.settings.SettingsPanePlaceholder()
         } else {
-            com.mochyy.mochymusic.ui.screens.settings.MochySettingsScreen(navController = navController)
+            CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
+                com.mochyy.mochymusic.ui.screens.settings.MochySettingsScreen(navController = navController)
+            }
         }
     }
 
     // app behaviour kept general's route, so old links and search results still land on it
-    composable("general_settings") {
+    settingsGridComposable("general_settings") {
         com.mochyy.mochymusic.ui.screens.settings.AppBehaviourSettingsScreen(navController = navController)
     }
 
-    composable(com.mochyy.mochymusic.ui.screens.settings.integrations.IntegrationsRoute) {
+    settingsGridComposable(com.mochyy.mochymusic.ui.screens.settings.SecuritySettingsRoute) {
+        com.mochyy.mochymusic.ui.screens.settings.SecuritySettingsScreen(navController = navController)
+    }
+
+    settingsGridComposable(com.mochyy.mochymusic.ui.screens.settings.PlaybackSettingsRoute) {
+        com.mochyy.mochymusic.ui.screens.settings.PlaybackSettingsScreen(navController = navController)
+    }
+
+    settingsGridComposable(com.mochyy.mochymusic.ui.screens.settings.NowPlayingSettingsRoute) {
+        com.mochyy.mochymusic.ui.screens.settings.NowPlayingSettingsScreen(navController = navController)
+    }
+
+    composable(
+        route = com.mochyy.mochymusic.ui.screens.devices.SteeredSettingsRoute,
+        arguments = listOf(navArgument("section") { type = NavType.StringType }),
+    ) { entry ->
+        val section = entry.arguments?.getString("section").orEmpty()
+        com.mochyy.mochymusic.ui.screens.devices.SteeredSettingsCategoryScreen(
+            navController = navController,
+            sectionId = section,
+        )
+    }
+
+    settingsGridComposable(com.mochyy.mochymusic.ui.screens.settings.integrations.IntegrationsRoute) {
         com.mochyy.mochymusic.ui.screens.settings.integrations.IntegrationsScreen(navController = navController)
+    }
+
+
+
+    // one service's manage page, for every integration module
+    composable(
+        route = com.mochyy.mochymusic.ui.screens.settings.integrations.IntegrationManageRoutePattern,
+        arguments = listOf(navArgument("id") { type = NavType.StringType }),
+    ) { entry ->
+        com.mochyy.mochymusic.ui.screens.settings.integrations.IntegrationManageScreen(
+            navController = navController,
+            serviceId = entry.arguments?.getString("id").orEmpty(),
+        )
     }
 
     composable(com.mochyy.mochymusic.ui.screens.settings.integrations.discord.DiscordRoute) {
         com.mochyy.mochymusic.ui.screens.settings.integrations.discord.DiscordScreen(navController = navController)
+    }
+
+    composable(com.mochyy.mochymusic.ui.screens.social.SocialRoutes.Socials) {
+        val menuState = LocalMenuState.current
+        com.mochyy.mochymusic.ui.screens.social.SocialsScreen(
+            navController = navController,
+            onListenTogether = { local -> menuState.showListenTogetherSheet(local, navController) },
+        )
+    }
+
+    composable(
+        com.mochyy.mochymusic.ui.screens.together.TogetherRoutes.Hub,
+        arguments = listOf(navArgument("local") { type = NavType.BoolType; defaultValue = false }),
+    ) { entry ->
+        com.mochyy.mochymusic.ui.screens.together.ListenTogetherScreen(navController = navController, local = entry.arguments?.getBoolean("local") == true)
+    }
+
+    composable(
+        com.mochyy.mochymusic.ui.screens.together.TogetherRoutes.Create,
+        arguments = listOf(navArgument("local") { type = NavType.BoolType; defaultValue = false }),
+    ) { entry ->
+        com.mochyy.mochymusic.ui.screens.together.CreateRoomScreen(navController = navController, local = entry.arguments?.getBoolean("local") == true)
+    }
+
+    composable(
+        com.mochyy.mochymusic.ui.screens.together.TogetherRoutes.Join,
+        arguments = listOf(navArgument("local") { type = NavType.BoolType; defaultValue = false }),
+    ) { entry ->
+        com.mochyy.mochymusic.ui.screens.together.JoinRoomScreen(navController = navController, local = entry.arguments?.getBoolean("local") == true)
+    }
+
+    composable(com.mochyy.mochymusic.ui.screens.together.TogetherRoutes.Room) {
+        com.mochyy.mochymusic.ui.screens.together.RoomScreen(navController = navController)
+    }
+
+    composable(
+        com.mochyy.mochymusic.ui.screens.social.SocialRoutes.Profile,
+        arguments = listOf(navArgument("handle") { type = NavType.StringType }),
+    ) {
+        val menuState = LocalMenuState.current
+        com.mochyy.mochymusic.ui.screens.social.SocialProfileScreen(
+            navController = navController,
+            onListenTogether = { local -> menuState.showListenTogetherSheet(local, navController) },
+        )
+    }
+
+    composable(com.mochyy.mochymusic.ui.screens.social.SocialRoutes.Edit) {
+        com.mochyy.mochymusic.ui.screens.social.EditSocialProfileScreen(navController = navController)
+    }
+
+    composable(
+        com.mochyy.mochymusic.ui.screens.social.SocialRoutes.People,
+        arguments = listOf(navArgument("handle") { type = NavType.StringType }, navArgument("list") { type = NavType.StringType }),
+    ) {
+        com.mochyy.mochymusic.ui.screens.social.SocialPeopleScreen(navController = navController)
+    }
+
+    composable(com.mochyy.mochymusic.ui.screens.settings.integrations.backup.BackupRoute) {
+        com.mochyy.mochymusic.ui.screens.settings.integrations.backup.BackupScreen(navController = navController)
     }
 
     composable(
@@ -447,7 +798,7 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.settings.devspace.DevPlaygroundScreen(navController = navController)
     }
 
-    composable(com.mochyy.mochymusic.ui.screens.settings.storage.StorageRoute) {
+    settingsGridComposable(com.mochyy.mochymusic.ui.screens.settings.storage.StorageRoute) {
         com.mochyy.mochymusic.ui.screens.settings.storage.StorageScreen(navController = navController)
     }
 
@@ -495,9 +846,6 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.settings.importsync.AccountImportScreen(navController = navController)
     }
 
-    composable(com.mochyy.mochymusic.ui.screens.settings.importsync.YouTubeLoginRoute) {
-        com.mochyy.mochymusic.ui.screens.settings.importsync.YouTubeLoginScreen(navController = navController)
-    }
 
     composable("equalizer") {
         com.mochyy.mochymusic.ui.screens.equalizer.EqualizerScreen(navController = navController)
@@ -507,11 +855,11 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.gesture.GestureScreen(navController = navController)
     }
 
-    composable("customisation_settings") {
+    settingsGridComposable("customisation_settings") {
         com.mochyy.mochymusic.ui.screens.gesture.CustomisationScreen(navController = navController)
     }
 
-    composable("audio_lab") {
+    settingsGridComposable("audio_lab") {
         com.mochyy.mochymusic.ui.screens.audiolab.AudioLabScreen(navController = navController)
     }
 
@@ -519,7 +867,23 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.audiolab.AudioFxScreen(navController = navController)
     }
 
-    composable("audio_quality") {
+    composable("audio_stage") {
+        com.mochyy.mochymusic.ui.screens.audiolab.stage.StageScreen(navController = navController)
+    }
+
+    composable("audio_mixer") {
+        com.mochyy.mochymusic.ui.screens.audiolab.mixer.MixerScreen(navController = navController)
+    }
+
+    composable("audio_mixer_bus/{id}", arguments = listOf(navArgument("id") { type = NavType.IntType })) { entry ->
+        com.mochyy.mochymusic.ui.screens.audiolab.mixer.BusScreen(navController = navController, busId = entry.arguments?.getInt("id") ?: 0)
+    }
+
+    composable("audio_liveprog/{uid}", arguments = listOf(navArgument("uid") { type = NavType.LongType })) { entry ->
+        com.mochyy.mochymusic.ui.screens.audiolab.mixer.LiveprogEditorScreen(navController = navController, uid = entry.arguments?.getLong("uid") ?: 0L)
+    }
+
+    settingsGridComposable("audio_quality") {
         com.mochyy.mochymusic.ui.screens.audiolab.AudioQualityScreen(navController = navController)
     }
 
@@ -527,8 +891,65 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.audiolab.AudioPassScreen(navController = navController)
     }
 
-    composable(com.mochyy.mochymusic.ui.screens.settings.modules.ModulesRoute) {
+    settingsGridComposable(com.mochyy.mochymusic.ui.screens.settings.modules.ModulesRoute) {
         com.mochyy.mochymusic.ui.screens.settings.modules.ModulesScreen(navController = navController)
+    }
+    // one shelf of the module manager
+    composable(
+        route = com.mochyy.mochymusic.ui.screens.settings.modules.ModuleCategoryRoutePattern,
+        arguments = listOf(navArgument("id") { type = NavType.StringType }),
+    ) { entry ->
+        com.mochyy.mochymusic.ui.screens.settings.modules.ModuleCategoryScreen(
+            navController = navController,
+            category = com.mochyy.mochymusic.modules.ModuleCategory.fromWire(entry.arguments?.getString("id")) ?: com.mochyy.mochymusic.modules.ModuleCategory.Sources,
+        )
+    }
+    // the node editor, opened on one slot's node when a setting sent us here
+    settingsGridComposable(
+        route = com.mochyy.mochymusic.ui.screens.settings.appmanager.AppManagerRoutePattern,
+        arguments = listOf(navArgument("focus") { type = NavType.StringType; nullable = true; defaultValue = null }),
+    ) { entry ->
+        com.mochyy.mochymusic.ui.screens.settings.appmanager.AppManagerScreen(
+            navController = navController,
+            focus = com.mochyy.mochymusic.modules.graph.Slot.fromWire(entry.arguments?.getString("focus")),
+        )
+    }
+    // expands from the Module store card in Settings grid, and also acts as a cover source when a module opens its store page
+    settingsGridComposable(
+        route = com.mochyy.mochymusic.ui.screens.settings.modules.ModuleBrowserRoute,
+        exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) },
+        popEnterTransition = { coverReturnFrom(targetState.id, initialState.destination.route) },
+    ) {
+        com.mochyy.mochymusic.ui.screens.settings.modules.ModuleBrowserScreen(navController = navController)
+    }
+    // one of the store's charts on its own page, on the store's own list so it never asks the feed again
+    coverSourceComposable(
+        route = com.mochyy.mochymusic.ui.screens.settings.modules.ModuleChartRoutePattern,
+        arguments = listOf(navArgument("chart") { type = NavType.StringType }),
+    ) { entry ->
+        val browser = remember(entry) { navController.getBackStackEntry(com.mochyy.mochymusic.ui.screens.settings.modules.ModuleBrowserRoute) }
+        com.mochyy.mochymusic.ui.screens.settings.modules.ModuleChartScreen(
+            navController = navController,
+            chart = com.mochyy.mochymusic.modules.browser.StoreChart.fromWire(entry.arguments?.getString("chart"))
+                ?: com.mochyy.mochymusic.modules.browser.StoreChart.Popular,
+            viewModel = hiltViewModel(browser),
+        )
+    }
+    composable(
+        route = com.mochyy.mochymusic.ui.screens.settings.modules.ModuleStoreRoutePattern,
+        arguments = listOf(navArgument("post") { type = NavType.StringType }),
+        enterTransition = CoverEnter,
+        popExitTransition = CoverPopExit,
+    ) { entry ->
+        // the store page borrows the browser's list, so opening a module never waits on the feed again
+        val browser = remember(entry) { navController.getBackStackEntry(com.mochyy.mochymusic.ui.screens.settings.modules.ModuleBrowserRoute) }
+        CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
+            com.mochyy.mochymusic.ui.screens.settings.modules.ModuleStoreScreen(
+                navController = navController,
+                post = entry.arguments?.getString("post").orEmpty(),
+                viewModel = hiltViewModel(browser),
+            )
+        }
     }
 
     composable(
@@ -541,7 +962,7 @@ fun NavGraphBuilder.navigationBuilder(
         )
     }
 
-    composable(
+    settingsGridComposable(
         route = com.mochyy.mochymusic.ui.screens.settings.modules.ModulePageRoutePattern,
         arguments = listOf(navArgument("id") { type = NavType.StringType }, navArgument("page") { type = NavType.StringType }),
     ) { entry ->
@@ -568,8 +989,13 @@ fun NavGraphBuilder.navigationBuilder(
     }
 
     composable(
-        route = "search/{query}",
+        route = "search/{query}?provider={provider}",
         arguments = listOf(
+            navArgument("provider") {
+                type = NavType.StringType
+                nullable = true
+                defaultValue = null
+            },
             navArgument("query") {
                 type = NavType.StringType
             },
@@ -579,14 +1005,14 @@ fun NavGraphBuilder.navigationBuilder(
         },
         exitTransition = {
             when {
-                targetState.destination.route.opensFromCover() -> libraryExitTo(targetState.destination.route)
+                targetState.destination.route.opensFromCover() -> libraryExitTo(initialState.id, targetState.destination.route)
                 targetState.destination.route?.startsWith("search/") == true -> fadeOut(tween(200))
                 else -> fadeOut(tween(200)) + slideOutHorizontally { -it / 2 }
             }
         },
         popEnterTransition = {
             when {
-                initialState.destination.route.opensFromCover() -> coverReturnFrom(initialState.destination.route)
+                initialState.destination.route.opensFromCover() -> coverReturnFrom(targetState.id, initialState.destination.route)
                 initialState.destination.route?.startsWith("search/") == true -> fadeIn(tween(250))
                 else -> fadeIn(tween(250)) + slideInHorizontally { -it / 2 }
             }
@@ -608,17 +1034,11 @@ fun NavGraphBuilder.navigationBuilder(
             },
         ),
 
-        enterTransition = { fadeIn(tween(300)) },
-        exitTransition = { libraryExitTo(targetState.destination.route) ?: fadeOut(tween(200)) },
-        popEnterTransition = { coverReturnFrom(initialState.destination.route) ?: fadeIn(tween(300)) },
+        enterTransition = CoverEnter,
+        exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) ?: fadeOut(tween(200)) },
+        popEnterTransition = { coverReturnFrom(targetState.id, initialState.destination.route) ?: fadeIn(tween(300)) },
 
-        popExitTransition = {
-            scaleOut(
-                animationSpec = tween(260),
-                targetScale = 0.82f,
-                transformOrigin = TransformOrigin(0.5f, 0.22f),
-            ) + fadeOut(tween(180))
-        },
+        popExitTransition = CoverPopExit,
     ) {
         CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
             AlbumScreen(navController, scrollBehavior)
@@ -696,17 +1116,11 @@ fun NavGraphBuilder.navigationBuilder(
                 type = NavType.StringType
             },
         ),
-        enterTransition = { fadeIn(tween(300)) },
-        exitTransition = { libraryExitTo(targetState.destination.route) ?: fadeOut(tween(200)) },
-        popEnterTransition = { coverReturnFrom(initialState.destination.route) ?: fadeIn(tween(300)) },
+        enterTransition = CoverEnter,
+        exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) ?: fadeOut(tween(200)) },
+        popEnterTransition = { coverReturnFrom(targetState.id, initialState.destination.route) ?: fadeIn(tween(300)) },
 
-        popExitTransition = {
-            scaleOut(
-                animationSpec = tween(260),
-                targetScale = 0.82f,
-                transformOrigin = TransformOrigin(0.5f, 0.22f),
-            ) + fadeOut(tween(180))
-        },
+        popExitTransition = CoverPopExit,
     ) {
         CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
             OnlinePlaylistScreen(navController, scrollBehavior)
@@ -714,23 +1128,21 @@ fun NavGraphBuilder.navigationBuilder(
     }
 
     composable(
-        route = "local_playlist/{playlistId}",
+        route = "local_playlist/{playlistId}?mixIt={mixIt}",
         arguments = listOf(
             navArgument("playlistId") {
                 type = NavType.StringType
             },
+            navArgument("mixIt") {
+                type = NavType.BoolType
+                defaultValue = false
+            },
         ),
-        enterTransition = { fadeIn(tween(300)) },
-        exitTransition = { libraryExitTo(targetState.destination.route) ?: fadeOut(tween(200)) },
-        popEnterTransition = { coverReturnFrom(initialState.destination.route) ?: fadeIn(tween(300)) },
+        enterTransition = CoverEnter,
+        exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) ?: fadeOut(tween(200)) },
+        popEnterTransition = { coverReturnFrom(targetState.id, initialState.destination.route) ?: fadeIn(tween(300)) },
 
-        popExitTransition = {
-            scaleOut(
-                animationSpec = tween(260),
-                targetScale = 0.82f,
-                transformOrigin = TransformOrigin(0.5f, 0.22f),
-            ) + fadeOut(tween(180))
-        },
+        popExitTransition = CoverPopExit,
     ) {
         CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
             LocalPlaylistScreen(navController, scrollBehavior)
@@ -744,17 +1156,11 @@ fun NavGraphBuilder.navigationBuilder(
                 type = NavType.StringType
             },
         ),
-        enterTransition = { fadeIn(tween(300)) },
-        exitTransition = { libraryExitTo(targetState.destination.route) ?: fadeOut(tween(200)) },
-        popEnterTransition = { coverReturnFrom(initialState.destination.route) ?: fadeIn(tween(300)) },
+        enterTransition = CoverEnter,
+        exitTransition = { libraryExitTo(initialState.id, targetState.destination.route) ?: fadeOut(tween(200)) },
+        popEnterTransition = { coverReturnFrom(targetState.id, initialState.destination.route) ?: fadeIn(tween(300)) },
 
-        popExitTransition = {
-            scaleOut(
-                animationSpec = tween(260),
-                targetScale = 0.82f,
-                transformOrigin = TransformOrigin(0.5f, 0.22f),
-            ) + fadeOut(tween(180))
-        },
+        popExitTransition = CoverPopExit,
     ) {
         CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
             AutoPlaylistScreen(navController, scrollBehavior)
@@ -827,79 +1233,5 @@ fun NavGraphBuilder.navigationBuilder(
 
     coverSourceComposable("library/artists") {
         com.mochyy.mochymusic.ui.screens.library.LibraryArtistsScreen(navController = navController)
-    }
-}
-
-internal data class LocalAudioMetadata(
-    val title: String,
-    val artist: String,
-    val album: String?,
-    val durationSeconds: Int,
-    val mimeType: String?,
-    val bitrate: Int?,
-    val sampleRate: Int?,
-    val embeddedArtwork: ByteArray?,
-    val albumArtist: String? = null,
-    val trackNumber: Int? = null,
-    val discNumber: Int? = null,
-    val year: Int? = null,
-)
-
-internal fun extractAudioMetadata(
-    context: android.content.Context,
-    uri: Uri,
-): LocalAudioMetadata {
-    val retriever = MediaMetadataRetriever()
-    return try {
-        retriever.setDataSource(context, uri)
-        val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-            ?: uri.lastPathSegment?.substringBeforeLast('.') ?: "Unknown"
-        val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-            ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
-            ?: "Unknown Artist"
-        val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            ?.toLongOrNull() ?: 0L
-        val mimeType = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
-            ?: context.contentResolver.getType(uri)
-        val bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
-            ?.toIntOrNull()
-        val sampleRate = try {
-
-            if (android.os.Build.VERSION.SDK_INT >= 31) {
-                retriever.extractMetadata(38)?.toIntOrNull()
-            } else null
-        } catch (_: Exception) { null }
-        val embeddedArtwork = try { retriever.embeddedPicture } catch (_: Exception) { null }
-        // track and disc tags often read "3/12", the part before the slash is the number
-        fun number(key: Int) = retriever.extractMetadata(key)?.substringBefore('/')?.trim()?.toIntOrNull()
-        LocalAudioMetadata(
-            title = title,
-            artist = artist,
-            album = album,
-            durationSeconds = (durationMs / 1000).toInt(),
-            mimeType = mimeType,
-            bitrate = bitrate,
-            sampleRate = sampleRate,
-            embeddedArtwork = embeddedArtwork,
-            albumArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
-            trackNumber = number(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER),
-            discNumber = number(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER),
-            year = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_YEAR)?.take(4)?.toIntOrNull(),
-        )
-    } catch (e: Exception) {
-
-        LocalAudioMetadata(
-            title = uri.lastPathSegment?.substringBeforeLast('.') ?: "Unknown",
-            artist = "Unknown Artist",
-            album = null,
-            durationSeconds = 0,
-            mimeType = context.contentResolver.getType(uri),
-            bitrate = null,
-            sampleRate = null,
-            embeddedArtwork = null,
-        )
-    } finally {
-        retriever.release()
     }
 }

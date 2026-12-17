@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Spacer
@@ -26,15 +25,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
+import com.mochyy.mochymusic.ui.component.LocalSettingsScroll
+import com.mochyy.mochymusic.ui.component.SettingsScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,14 +65,18 @@ import androidx.compose.ui.unit.sp
 import com.mochyy.mochymusic.LocalPlayerAwareWindowInsets
 import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.ui.component.BlurEffectCache
+import com.mochyy.mochymusic.ui.theme.CircleShape
 import com.mochyy.mochymusic.ui.theme.InterFontFamily
 import kotlin.math.roundToInt
+import com.mochyy.mochymusic.ui.theme.RoundedCornerShape
+import com.mochyy.mochymusic.ui.theme.squarable
 import com.mochyy.mochymusic.ui.utils.stableStatusBars
 
 /** the backdrop behind the sheet, and the sheet itself */
 private val PageBackdrop = Color(0xFF141416)
 private val SheetColor = Color.Black
 private val SheetCorner = 40.dp
+private val SheetShape by squarable { RoundedCornerShape(topStart = SheetCorner, topEnd = SheetCorner) }
 
 /** past this the sheet's content stops widening, so a tablet reads like a wide phone */
 private val ContentMaxWidth = 680.dp
@@ -106,47 +111,48 @@ fun AudioLabPage(
     val statusTop = WindowInsets.stableStatusBars.asPaddingValues().calculateTopPadding()
     val bottomInset = LocalPlayerAwareWindowInsets.current.asPaddingValues().calculateBottomPadding()
 
-    BoxWithConstraints(
+    // single subcompose pass without an outer box with constraints so opening audio lab skips a nested layout pass
+    SubcomposeLayout(
         modifier = modifier
             .fillMaxSize()
-            // what shows round the backdrop's edges as it shrinks back
             .background(Color.Black),
-    ) {
+    ) { constraints ->
+        val maxWidth = constraints.maxWidth.toDp()
+        val viewport = constraints.maxHeight.toDp()
         val wide = maxWidth > ContentMaxWidth + SideMargin * 2
         // on a tablet the title lines up with the sheet's content, not the screen's edge
         val inset = if (wide) (maxWidth - ContentMaxWidth) / 2 + SideMargin else SideMargin
         val titleScale = (maxWidth / 400.dp).coerceIn(1f, 1.6f)
-        val viewport = maxHeight
+        val loose = constraints.copy(minWidth = 0, minHeight = 0, maxHeight = Constraints.Infinity)
+        // measured on its own first, to know where the sheet starts; the one drawn is in the backdrop
+        val headerHeight = subcompose("measure") {
+            LabHeader(title, subtitle, inset, statusTop, titleScale)
+        }.maxOfOrNull { it.measure(loose).height } ?: 0
+        val headerDp = headerHeight.toDp()
 
-        SubcomposeLayout(Modifier.fillMaxSize()) { constraints ->
-            val loose = constraints.copy(minWidth = 0, minHeight = 0, maxHeight = Constraints.Infinity)
-            // measured on its own first, to know where the sheet starts; the one drawn is in the backdrop
-            val headerHeight = subcompose("measure") {
-                LabHeader(title, subtitle, inset, statusTop, titleScale)
-            }.maxOfOrNull { it.measure(loose).height } ?: 0
-            val headerDp = headerHeight.toDp()
-
-            val backdrop = subcompose("backdrop") {
-                LabBackdrop(scroll, headerHeight) {
-                    if (art != null) {
-                        // mostly covered and blurred: it stops animating there
-                        val hidden = remember(headerHeight) { derivedStateOf { scroll.value >= headerHeight * 0.6f } }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .fillMaxWidth(if (wide) 0.4f else 0.5f)
-                                // past the header's bottom, so what stands in it dips under the sheet
-                                .height(headerDp + LabArtOverhang)
-                                .padding(top = statusTop + 24.dp),
-                        ) { art(hidden) }
-                    }
-                    LabHeader(title, subtitle, inset, statusTop, titleScale)
+        val backdrop = subcompose("backdrop") {
+            LabBackdrop(scroll, headerHeight) {
+                if (art != null) {
+                    // mostly covered and blurred: it stops animating there
+                    val hidden = remember(headerHeight) { derivedStateOf { scroll.value >= headerHeight * 0.6f } }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .fillMaxWidth(if (wide) 0.4f else 0.5f)
+                            // past the header's bottom, so what stands in it dips under the sheet
+                            .height(headerDp + LabArtOverhang)
+                            .padding(top = statusTop + 24.dp),
+                    ) { art(hidden) }
                 }
-            }.map { it.measure(constraints) }
+                LabHeader(title, subtitle, inset, statusTop, titleScale)
+            }
+        }.map { it.measure(constraints) }
 
-            val body = subcompose("body") {
-                // its own layer: scrolling repaints the sheet, not the backdrop and title behind it
-                Box(Modifier.fillMaxSize().graphicsLayer()) {
+        val body = subcompose("body") {
+            val settingsScroll = remember(scroll, statusTop) { SettingsScroll(scroll, statusTop + 88.dp) }
+            // its own layer: scrolling repaints the sheet, not the backdrop and title behind it
+            Box(Modifier.fillMaxSize().graphicsLayer()) {
+                CompositionLocalProvider(LocalSettingsScroll provides settingsScroll) {
                     Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
                         Spacer(Modifier.height(headerDp))
                         Column(
@@ -154,8 +160,8 @@ fun AudioLabPage(
                                 .fillMaxWidth()
                                 // black to the bottom even when there's little on the page
                                 .heightIn(min = viewport - headerDp + SheetCorner)
-                                .clip(RoundedCornerShape(topStart = SheetCorner, topEnd = SheetCorner))
-                                .background(SheetColor),
+                                // drawn round, never clipped: a two-corner clip is a path, and compose drops every touch past 8192 px down a path
+                                .background(SheetColor, SheetShape),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Column(
@@ -168,21 +174,27 @@ fun AudioLabPage(
                             )
                         }
                     }
-                    TopScrim(scroll, headerHeight, statusTop)
-                    LabBackButton(onBack, Modifier.padding(start = inset, top = statusTop + 14.dp))
                 }
-            }.map { it.measure(constraints) }
-
-            layout(constraints.maxWidth, constraints.maxHeight) {
-                backdrop.forEach { it.place(0, 0) }
-                body.forEach { it.place(0, 0) }
+                TopScrim(scroll, headerHeight, statusTop)
+                LabBackButton(onBack, Modifier.padding(start = inset, top = statusTop + 14.dp))
             }
+        }.map { it.measure(constraints) }
+
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            backdrop.forEach { it.place(0, 0) }
+            body.forEach { it.place(0, 0) }
         }
     }
 }
 
 /** how far the header's picture reaches below the header, under the sheet */
 internal val LabArtOverhang = 64.dp
+
+// Pre-allocated rounded shapes (0dp..30dp in 0.5dp steps) so scrolling LabBackdrop allocates zero shapes per pixel.
+private const val LabBackdropMaxStep = 60
+private val LabBackdropShapes = Array(LabBackdropMaxStep + 1) { step ->
+    RoundedCornerShape((step * 0.5f).dp)
+}
 
 /** the dotted backdrop with title and picture as one layer, it shrinks, rounds, dims and blurs as the sheet slides over it, blur only on android 12+ */
 @Composable
@@ -197,7 +209,7 @@ private fun LabBackdrop(scroll: ScrollState, headerHeight: Int, content: @Compos
                 scaleY = scale
                 transformOrigin = TransformOrigin(0.5f, 0f)
                 alpha = 1f - 0.4f * covered
-                shape = RoundedCornerShape((30f * covered).dp)
+                shape = LabBackdropShapes[(covered * LabBackdropMaxStep + 0.5f).toInt()]
                 clip = covered > 0f
                 // DECAL is android 12's, named outside this check it fails to load on older phones
                 renderEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -226,13 +238,16 @@ fun LabSheetTitle(text: String, modifier: Modifier = Modifier) {
     )
 }
 
+private val LabGroupShape = RoundedCornerShape(30.dp)
+private val TopScrimBrush = Brush.verticalGradient(listOf(Color.Black, Color.Black.copy(alpha = 0.85f), Color.Transparent))
+
 /** the rounded group a section's rows sit in */
 @Composable
 fun LabGroup(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(30.dp))
+            .clip(LabGroupShape)
             .background(Color(0xFF1A1A1C))
             .padding(12.dp),
         verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
@@ -339,7 +354,7 @@ private fun TopScrim(scroll: ScrollState, headerHeight: Int, statusTop: Dp) {
                 val reach = headerHeight - (statusTop + 64.dp).toPx()
                 alpha = ((scroll.value - reach) / 48.dp.toPx()).coerceIn(0f, 1f)
             }
-            .background(Brush.verticalGradient(listOf(Color.Black, Color.Black.copy(alpha = 0.85f), Color.Transparent))),
+            .background(TopScrimBrush),
     )
 }
 
@@ -356,9 +371,9 @@ internal fun LabBackButton(onBack: () -> Unit, modifier: Modifier = Modifier) {
     ) {
         Icon(
             painter = painterResource(R.drawable.arrow_back_ios),
-            contentDescription = "Back",
+            contentDescription = stringResource(R.string.lab_back),
             tint = Color.White,
-            modifier = Modifier.size(15.dp).offset(x = 2.dp),
+            modifier = Modifier.size(15.dp),
         )
     }
 }

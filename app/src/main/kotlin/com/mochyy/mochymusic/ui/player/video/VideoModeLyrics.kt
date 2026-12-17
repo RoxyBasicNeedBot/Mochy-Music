@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -157,7 +158,7 @@ internal class VideoLyricLook(
 internal fun rememberVideoLyrics(): VideoLyrics {
     val connection = LocalPlayerConnection.current ?: return remember { VideoLyrics(emptyList(), false, true) }
     val metadata by connection.mediaMetadata.collectAsState()
-    val entity by connection.currentLyrics.collectAsState(initial = null)
+    val entity = connection.currentLyrics.collectAsState().value?.takeIf { it.id == metadata?.id }
     // the flagship's card is what usually asks for a song's lyrics; here nothing else does
     val loader: LyricsScreenViewModel = hiltViewModel()
     LaunchedEffect(metadata?.id) { metadata?.let(loader::ensureLyricsLoaded) }
@@ -218,7 +219,6 @@ internal fun VideoLyricRow(
         state = state,
         blurStage = blurStage,
         positionProvider = positionProvider,
-        accentColor = Color.White,
         onClick = onClick,
         modifier = modifier,
         subLine = shown.subLine,
@@ -318,9 +318,10 @@ internal fun VideoRegularLyrics(
                     .fillMaxSize()
                     .drawBehind {
                         val strength = shadeOn * (1f - smooth(state.pane.value * 1.6f))
-                        if (strength < 0.01f) return@drawBehind
+                        if (strength < 0.01f || size.width <= 0f || size.height <= 0f) return@drawBehind
                         // one round gradient squashed flat: darkest in the corner, fading up and across in a single draw
                         val radius = size.width * ShadeWidth
+                        if (radius <= 0f) return@drawBehind
                         val center = Offset(size.width * shadeSide, size.height)
                         scale(scaleX = 1f, scaleY = size.height * ShadeHeight / radius, pivot = center) {
                             drawCircle(
@@ -495,7 +496,7 @@ internal fun VideoPaneLyrics(
         lyrics = lyrics,
         look = look,
         restingOffset = paneRestingOffset(frame),
-        bottomPadding = (frame.height - PaneListTop) * 0.6f,
+        bottomPadding = ((frame.height - PaneListTop) * 0.6f).coerceAtLeast(0.dp),
         positionProvider = positionProvider,
         modifier = modifier.fillMaxSize().padding(top = PaneListTop),
         opening = { state.pane.value },
@@ -539,13 +540,14 @@ internal fun FollowingLyrics(
             return@Box
         }
 
-        val progress by connection.progressState.collectAsState()
-        val offsetMs by connection.lyricsOffsetMs.collectAsState()
+        // keep progress and offset as state holders so derived line indices stay live without recomposing on ticks
+        val progress = connection.progressState.collectAsState()
+        val offsetState = connection.lyricsOffsetMs.collectAsState()
         val currentIndex by remember(lines, unsynced) {
-            derivedStateOf { if (unsynced) -1 else LyricsUtils.findCurrentLineIndex(lines, progress.position + offsetMs) }
+            derivedStateOf { if (unsynced) -1 else LyricsUtils.findCurrentLineIndex(lines, progress.value.position + offsetState.value) }
         }
         val anchorIndex by remember(lines, unsynced) {
-            derivedStateOf { if (unsynced) -1 else lyricAnchorIndex(lines, progress.position + offsetMs) }
+            derivedStateOf { if (unsynced) -1 else lyricAnchorIndex(lines, progress.value.position + offsetState.value) }
         }
         val rows = remember(lines) { buildLyricRows(lines) }
         val rowOfLine = remember(rows, lines) {
@@ -554,7 +556,7 @@ internal fun FollowingLyrics(
             }
         }
         val activeInterlude by remember(lines, rows) {
-            derivedStateOf { activeInterludeOf(rows, progress.position + offsetMs) }
+            derivedStateOf { activeInterludeOf(rows, progress.value.position + offsetState.value) }
         }
         val useAgents = remember(lines) { usesAgentAlignment(lines) }
         val anchorRow by remember(rowOfLine) { derivedStateOf { rowOfLine.getOrNull(anchorIndex) ?: -1 } }
@@ -568,13 +570,21 @@ internal fun FollowingLyrics(
         LaunchedEffect(stagger) { stagger.run() }
 
         var followPlayback by remember { mutableStateOf(true) }
-        var isAutoScrolling by remember { mutableStateOf(false) }
-        val userScrolling by remember { derivedStateOf { listState.isScrollInProgress && !isAutoScrolling } }
-        LaunchedEffect(userScrolling) { if (userScrolling) followPlayback = false }
-        LaunchedEffect(userScrolling, followPlayback) {
-            if (!followPlayback && !userScrolling) {
-                delay(IdleRecenterDelayMs)
-                followPlayback = true
+        var autoScrollCount by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+        val isDraggedState = listState.interactionSource.collectIsDraggedAsState()
+        val userScrollingState = remember { derivedStateOf { isDraggedState.value || (listState.isScrollInProgress && autoScrollCount == 0) } }
+        LaunchedEffect(listState) {
+            snapshotFlow { userScrollingState.value }.collect { scrolling ->
+                if (scrolling) followPlayback = false
+            }
+        }
+        LaunchedEffect(followPlayback, listState) {
+            if (followPlayback) return@LaunchedEffect
+            snapshotFlow { userScrollingState.value }.collectLatest { scrolling ->
+                if (!scrolling) {
+                    delay(IdleRecenterDelayMs)
+                    followPlayback = true
+                }
             }
         }
 
@@ -586,8 +596,8 @@ internal fun FollowingLyrics(
                 if (target !in lines.indices) return@collectLatest
                 val targetRow = rowOfLine[target]
                 snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
+                autoScrollCount++
                 try {
-                    isAutoScrolling = true
                     // still opening or closing: the line goes straight to its place, the flight needs it there
                     if (opening() < 0.999f) {
                         listState.scrollToItem(targetRow, 0)
@@ -596,6 +606,12 @@ internal fun FollowingLyrics(
                     val layoutInfo = listState.layoutInfo
                     val visible = layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetRow }
                     if (visible == null) {
+                        val firstVisible = listState.firstVisibleItemIndex
+                        if (kotlin.math.abs(targetRow - firstVisible) > 8) {
+                            val stagingRow = (targetRow + if (targetRow > firstVisible) -4 else 4)
+                                .coerceIn(0, (rows.size - 1).coerceAtLeast(0))
+                            listState.scrollToItem(stagingRow, 0)
+                        }
                         listState.animateScrollToItem(targetRow, 0)
                         return@collectLatest
                     }
@@ -623,7 +639,7 @@ internal fun FollowingLyrics(
                         }
                     }
                 } finally {
-                    isAutoScrolling = false
+                    autoScrollCount = (autoScrollCount - 1).coerceAtLeast(0)
                 }
             }
         }
@@ -672,7 +688,7 @@ internal fun FollowingLyrics(
                             startMs = row.startMs,
                             endMs = row.endMs,
                             positionProvider = positionProvider,
-                            bloom = look.motion.shaded && !userScrolling,
+                            bloom = look.motion.shaded && !userScrollingState.value,
                             highBloom = look.highBloom,
                             visible = activeInterlude == row.afterIndex,
                             collapseEasing = recenterEasingFor(look.motion),
@@ -696,11 +712,11 @@ internal fun FollowingLyrics(
                             VideoLyricRow(
                                 entry = row.entry,
                                 state = lineState.state,
-                                blurStage = if (userScrolling || !look.blurAllowed) 0 else lineState.blurStage,
+                                blurStage = if (userScrollingState.value || !look.blurAllowed) 0 else lineState.blurStage,
                                 positionProvider = positionProvider,
                                 alignment = alignmentFor(row.entry, useAgents),
                                 look = look,
-                                suppressEffects = userScrolling,
+                                suppressEffects = userScrollingState.value,
                                 onClick = {
                                     if (!unsynced) {
                                         connection.player.seekTo(row.entry.time)

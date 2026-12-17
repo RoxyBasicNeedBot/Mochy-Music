@@ -1,6 +1,15 @@
 #!/bin/bash
 set -e
 
+# BSD sed needs an empty backup suffix; GNU sed does not.
+sed_in_place() {
+    if [[ "$OSTYPE" == darwin* ]]; then
+        sed -i '' "$@"
+    else
+        sed -i "$@"
+    fi
+}
+
 # build defaults
 BUILD_ATTEMPT_FILE=".build_number"
 if [ ! -f "$BUILD_ATTEMPT_FILE" ]; then
@@ -18,13 +27,15 @@ CHANGELOG_TEXT=""
 CUSTOM_BUILD_INFO=""
 IS_CUSTOM_BUILD=false
 NIGHTLY_NUMBER=""
+GH_BUILD=false
+GH_TARGET="release-arm64"
 
 BETA_NOTICE_FILE="app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/beta/BetaNoticeScreen.kt"
 
 cleanup() {
     # a nightly's fourth number only lives for its own build
     if [ -n "$NIGHTLY_NUMBER" ] && [ -n "$BASE_VERSION" ] && [ -n "$BUILD_ATTEMPT" ]; then
-        sed -i '' "s/versionName = \".*\"/versionName = \"$BASE_VERSION build#$BUILD_ATTEMPT\"/g" app/build.gradle.kts
+        sed_in_place "s/versionName = \".*\"/versionName = \"$BASE_VERSION build#$BUILD_ATTEMPT\"/g" app/build.gradle.kts
     fi
     if [ "$IS_CUSTOM_BUILD" = true ]; then
         echo ""
@@ -36,6 +47,92 @@ cleanup() {
     fi
 }
 trap cleanup EXIT INT TERM
+
+# builds on github actions with the real keys instead of on this mac, then pulls the apk into apk-generated/github
+gh_build() {
+    local repo="realidkroo/Mochy-Music"
+    if ! command -v gh > /dev/null; then
+        echo "The GitHub CLI (gh) isn't installed, so there's no way to start the build."
+        exit 1
+    fi
+    # the repo owner's login can start runs and read artifacts, whichever gh account is active
+    local token
+    token=$(gh auth token --user "${MOCHY_GH_USER:-realidkroo}" 2> /dev/null) || token=""
+    [ -n "$token" ] && export GH_TOKEN="$token"
+
+    # github builds what's pushed, so say when this mac has more than that
+    local branch ahead
+    branch=$(git rev-parse --abbrev-ref HEAD)
+    git fetch -q origin "$branch" 2> /dev/null || true
+    ahead=$(git rev-list --count "origin/$branch..HEAD" 2> /dev/null || echo "?")
+    if [ "$ahead" != "0" ]; then
+        echo "Heads up: $ahead commit(s) on $branch aren't pushed, so GitHub builds origin/$branch without them."
+    fi
+    if ! git diff --quiet HEAD 2> /dev/null; then
+        echo "Heads up: uncommitted changes here won't be in the GitHub build."
+    fi
+
+    # run ids only go up, so the newest one before asking tells the new run apart
+    local before run_id=""
+    before=$(gh run list -R "$repo" --workflow release.yml -L 1 --json databaseId --jq '.[0].databaseId // 0')
+    echo "Starting a $GH_TARGET build on GitHub from $branch..."
+    gh workflow run release.yml -R "$repo" --ref "$branch" -f build="$GH_TARGET"
+    for _ in $(seq 1 30); do
+        run_id=$(gh run list -R "$repo" --workflow release.yml -L 1 --json databaseId --jq ".[0].databaseId // 0")
+        [ "$run_id" -gt "$before" ] && break
+        run_id=""
+        sleep 2
+    done
+    if [ -z "$run_id" ]; then
+        echo "The GitHub run didn't show up, have a look at https://github.com/$repo/actions"
+        exit 1
+    fi
+
+    echo "Building on GitHub, this takes about 15 minutes: https://github.com/$repo/actions/runs/$run_id"
+    if ! gh run watch "$run_id" -R "$repo" --interval 30 --exit-status > /dev/null; then
+        echo "The GitHub build failed: https://github.com/$repo/actions/runs/$run_id"
+        exit 1
+    fi
+
+    # kept out of apk-generated itself, so -commit never publishes a downloaded apk by accident
+    local dir="apk-generated/github"
+    local tmp="$dir/run-$run_id"
+    rm -rf "$tmp"
+    mkdir -p "$dir"
+    gh run download "$run_id" -R "$repo" -D "$tmp"
+    # a run can build several apks at once (arm64 and universal), each comes down under its artifact's name
+    local apk artifact name
+    artifact=""
+    while IFS= read -r apk; do
+        name=$(basename "$(dirname "$apk")")
+        mv "$apk" "$dir/$name.apk"
+        echo "Downloaded $dir/$name.apk"
+        # the phone gets the arm64 one when there's a choice
+        if [ -z "$artifact" ] || [[ "$name" == *arm64* ]]; then artifact="$name"; fi
+    done < <(find "$tmp" -name "*.apk")
+    rm -rf "$tmp"
+    if [ -z "$artifact" ]; then
+        echo "The run finished but had no apk to download."
+        exit 1
+    fi
+
+    if [ "$INSTALL_ON_DEVICES" = true ]; then
+        local package="com.mochy.mochymusic"
+        [ "$GH_TARGET" = "debug-arm64" ] && package="com.mochy.mochymusic.debug"
+        local devices
+        devices=$(adb devices | grep -v "^List" | grep -w "device" | cut -f1)
+        if [ -z "$devices" ]; then
+            echo "No devices connected to install."
+            return
+        fi
+        echo "$devices" | while IFS= read -r device; do
+            [ -z "$device" ] && continue
+            echo "Installing $artifact on device '$device'..."
+            adb -s "$device" install -r "$dir/$artifact.apk"
+            adb -s "$device" shell monkey -p "$package" -c android.intent.category.LAUNCHER 1
+        done
+    fi
+}
 
 # parse build arguments
 while [[ "$#" -gt 0 ]]; do
@@ -64,6 +161,13 @@ while [[ "$#" -gt 0 ]]; do
             echo "                           -commit publishes it as a GitHub prerelease that only the nightly"
             echo "                           channel picks up. Count up from the release it's built on."
             echo "  -k, --kill               Kill all active Gradle daemons and build processes and exit"
+            echo "  -gh                      Build on GitHub Actions with the real keys instead of on this Mac,"
+            echo "                           then download the apk into apk-generated/github (add -i to install it)."
+            echo "                           GitHub builds what's pushed. Pick what to build with one of:"
+            echo "  -releasearm                signed release arm64 apk (the default for -gh)"
+            echo "  -debugarm                  debug arm64 apk, signed with this Mac's debug key"
+            echo "  -releaseuniversal          signed release universal apk"
+            echo "  -releaseboth               signed release arm64 and universal apks, built side by side"
             echo ""
             echo "Examples:"
             echo "  ./build.sh --debug -i                              # Build debug universal APK & install"
@@ -75,6 +179,8 @@ while [[ "$#" -gt 0 ]]; do
             echo "  ./build.sh --install-only --release -commit \"notes\" # Publish existing release APKs"
             echo "  ./build.sh --release -cc -n 4 -commit \"notes\"    # Build and publish nightly <base>.4"
             echo "  ./build.sh -k                                      # Kill all active build processes"
+            echo "  ./build.sh -gh -releasearm                         # Signed release arm64 apk built on GitHub"
+            echo "  ./build.sh -gh -debugarm -i                        # Debug arm64 from GitHub, installed on the phone"
             exit 0
             ;;
         --debug) VARIANT="debug" ;;
@@ -107,6 +213,11 @@ while [[ "$#" -gt 0 ]]; do
             fi
             shift
             ;;
+        -gh|--github) GH_BUILD=true ;;
+        -releasearm) GH_BUILD=true; GH_TARGET="release-arm64" ;;
+        -debugarm) GH_BUILD=true; GH_TARGET="debug-arm64" ;;
+        -releaseuniversal) GH_BUILD=true; GH_TARGET="release-universal" ;;
+        -releaseboth) GH_BUILD=true; GH_TARGET="release-both" ;;
         -k|--kill)
             echo "Stopping all Gradle daemons and killing active build processes..."
             ./gradlew --stop 2>/dev/null || true
@@ -119,6 +230,11 @@ while [[ "$#" -gt 0 ]]; do
     esac
     shift
 done
+
+if [ "$GH_BUILD" = true ]; then
+    gh_build
+    exit 0
+fi
 
 if [ "$SKIP_BUILD" = false ]; then
     # configure custom build
@@ -152,7 +268,7 @@ if [ "$SKIP_BUILD" = false ]; then
 
     if [ -n "$CHANGE_VERSION" ]; then
         echo "Changing base app version to $CHANGE_VERSION..."
-        sed -i '' "s/versionName = \".*\"/versionName = \"$CHANGE_VERSION\"/g" app/build.gradle.kts
+        sed_in_place "s/versionName = \".*\"/versionName = \"$CHANGE_VERSION\"/g" app/build.gradle.kts
     fi
 
     # read base version
@@ -166,7 +282,7 @@ if [ "$SKIP_BUILD" = false ]; then
         GRADLE_FLAGS="-Pnightly=true"
         echo "Building nightly $VERSION_LABEL..."
     fi
-    sed -i '' "s/versionName = \".*\"/versionName = \"$VERSION_LABEL build#$BUILD_ATTEMPT\"/g" app/build.gradle.kts
+    sed_in_place "s/versionName = \".*\"/versionName = \"$VERSION_LABEL build#$BUILD_ATTEMPT\"/g" app/build.gradle.kts
 
     # update beta notice
     if [ -f "$BETA_NOTICE_FILE" ]; then
@@ -174,10 +290,10 @@ if [ "$SKIP_BUILD" = false ]; then
         if [ -n "$CUSTOM_DATE" ]; then
             NOTICE_TITLE="mochy build #$BUILD_ATTEMPT $VARIANT ($CUSTOM_DATE)"
         fi
-        sed -i '' -e "s/text = \"Mochy DEV PREV\"/text = \"$NOTICE_TITLE\"/g" "$BETA_NOTICE_FILE"
-        sed -i '' -e "s/text = \"mochy build #[0-9]* .*\"/text = \"$NOTICE_TITLE\"/g" "$BETA_NOTICE_FILE"
-        sed -i '' -e "s/text = \"[0-9]*\.[0-9]*\.[0-9]*DEV\"/text = \"$BASE_VERSION build#$BUILD_ATTEMPT\"/g" "$BETA_NOTICE_FILE"
-        sed -i '' -e "s/text = \"[0-9]*\.[0-9]*\.[0-9]* build#[0-9]*\"/text = \"$BASE_VERSION build#$BUILD_ATTEMPT\"/g" "$BETA_NOTICE_FILE"
+        sed_in_place -e "s/text = \"Mochy DEV PREV\"/text = \"$NOTICE_TITLE\"/g" "$BETA_NOTICE_FILE"
+        sed_in_place -e "s/text = \"mochy build #[0-9]* .*\"/text = \"$NOTICE_TITLE\"/g" "$BETA_NOTICE_FILE"
+        sed_in_place -e "s/text = \"[0-9]*\.[0-9]*\.[0-9]*DEV\"/text = \"$BASE_VERSION build#$BUILD_ATTEMPT\"/g" "$BETA_NOTICE_FILE"
+        sed_in_place -e "s/text = \"[0-9]*\.[0-9]*\.[0-9]* build#[0-9]*\"/text = \"$BASE_VERSION build#$BUILD_ATTEMPT\"/g" "$BETA_NOTICE_FILE"
     fi
 
     # select gradle task
@@ -294,11 +410,11 @@ if [ "$INSTALL_ON_DEVICES" = true ]; then
     else
         DEVICES=$(adb devices | grep -v "^List" | grep -w "device" | cut -f1)
         
-        PACKAGE_NAME="com.mochyy.mochymusic"
+        PACKAGE_NAME="com.mochy.mochymusic"
         if [ "$VARIANT" == "debug" ]; then
-            PACKAGE_NAME="com.mochyy.mochymusic.debug"
+            PACKAGE_NAME="com.mochy.mochymusic.debug"
         elif [ "$VARIANT" == "profileable" ]; then
-            PACKAGE_NAME="com.mochyy.mochymusic.profileable"
+            PACKAGE_NAME="com.mochy.mochymusic.profileable"
         fi
 
         if [ -z "$DEVICES" ]; then

@@ -15,6 +15,7 @@ import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import com.mochyy.mochymusic.playback.audio.AudioOutputs
 import java.nio.ByteBuffer
+import kotlin.math.pow
 
 /** android 14's bit-perfect mixer: the dac opens at exactly the song's format and our own track plays to it with nothing in between (docs/notes/audio-output.md) */
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -24,12 +25,26 @@ internal class MixerPass private constructor(
     private val mixer: AudioMixerAttributes,
     private val track: AudioTrack,
     override val bits: Int,
+    startDb: Double,
 ) : PassTransport {
 
     override val sampleRate = mixer.format.sampleRate
     override val channels = track.channelCount
     override val deviceName = device.productName?.toString()?.removePrefix("USB-Audio - ")?.trim().orEmpty().ifEmpty { "USB DAC" }
     override val capacityFrames = track.bufferSizeInFrames.toLong()
+
+    // android leaves bit-perfect volume to the dac's hardware, and many phones' usb audio has none, so the volume keys did nothing and it played at full blast; at 0 db not a sample changes
+    @Volatile private var volumeDb = startDb.coerceIn(AudioPass.SoftVolume.minDb, AudioPass.SoftVolume.maxDb)
+    @Volatile override var gain = gainAt(volumeDb)
+        private set
+
+    override val ownVolume get() = AudioPass.SoftVolume.copy(currentDb = volumeDb)
+
+    override fun setOwnVolume(db: Double): Boolean {
+        volumeDb = db.coerceIn(AudioPass.SoftVolume.minDb, AudioPass.SoftVolume.maxDb)
+        gain = gainAt(volumeDb)
+        return true
+    }
 
     @Volatile private var failure: String? = null
     private var nextCheck = 0L
@@ -77,7 +92,14 @@ internal class MixerPass private constructor(
 
     override fun playedFrames(): Long {
         val head = track.playbackHeadPosition.toLong() and 0xffffffffL
-        if (head < lastHead) wraps += 1L shl 32
+        // usb audio hals can briefly report a smaller head position after startup or pause; only a half-range drop is a real 32-bit wrap
+        if (head < lastHead) {
+            if (lastHead - head > (1L shl 31)) {
+                wraps += 1L shl 32
+            } else {
+                return wraps + lastHead
+            }
+        }
         lastHead = head
         return wraps + head
     }
@@ -86,7 +108,12 @@ internal class MixerPass private constructor(
         runCatching { track.removeOnRoutingChangedListener(routing) }
         runCatching { audio.removeOnPreferredMixerAttributesChangedListener(mixerChanged) }
         runCatching { track.release() }
-        runCatching { audio.clearPreferredMixerAttributes(AudioOutputs.MediaAttributes, device) }
+        // the next song may have set its own mixer for this dac already, and that one isn't ours to clear
+        runCatching {
+            if (audio.getPreferredMixerAttributes(AudioOutputs.MediaAttributes, device) == mixer) {
+                audio.clearPreferredMixerAttributes(AudioOutputs.MediaAttributes, device)
+            }
+        }
     }
 
     private fun check() {
@@ -105,6 +132,9 @@ internal class MixerPass private constructor(
         private const val FirstCheckMs = 600L
         private const val CheckMs = 250L
 
+        // the bottom of the range is silence, so the quietest step goes all the way down
+        private fun gainAt(db: Double): Float = if (db <= AudioPass.SoftVolume.minDb) 0f else 10.0.pow(db / 20).toFloat()
+
         /** the bit-perfect entry for this song: its own rate and channels, in the narrowest container that holds it whole */
         fun pick(audio: AudioManager, device: AudioDeviceInfo, rate: Int, channels: Int, sourceBits: Int): AudioMixerAttributes? {
             val mask = channelMask(channels)
@@ -117,7 +147,19 @@ internal class MixerPass private constructor(
                 .minByOrNull { it.second }?.first
         }
 
-        fun open(audio: AudioManager, device: AudioDeviceInfo, rate: Int, channels: Int, sourceBits: Int): MixerPass {
+        /** every rate the dac has a bit-perfect entry for at these channels, deep enough to hold the song whole */
+        fun rates(audio: AudioManager, device: AudioDeviceInfo, channels: Int, sourceBits: Int): Set<Int> {
+            val mask = channelMask(channels)
+            return runCatching { audio.getSupportedMixerAttributes(device) }.getOrDefault(emptyList())
+                .filter {
+                    it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT && it.format.channelMask == mask &&
+                        (integerBits(it.format.encoding) ?: 0) >= sourceBits
+                }
+                .map { it.format.sampleRate }
+                .toSet()
+        }
+
+        fun open(audio: AudioManager, device: AudioDeviceInfo, rate: Int, channels: Int, sourceBits: Int, startDb: Double): MixerPass {
             val attr = pick(audio, device, rate, channels, sourceBits)
                 ?: throw PassFailure("the dac has no bit-perfect $rate Hz ${sourceBits}-bit")
             if (!audio.setPreferredMixerAttributes(AudioOutputs.MediaAttributes, device, attr)) {
@@ -129,11 +171,12 @@ internal class MixerPass private constructor(
                 val frameBytes = channels * bits / 8
                 val minimum = AudioTrack.getMinBufferSize(rate, attr.format.channelMask, attr.format.encoding)
                 if (minimum <= 0) throw PassFailure("no track at $rate Hz ${bits}-bit")
+                // half a second queued: the player sleeps up to half of it, so a fifth of a second ran dry when a background wake-up came late
                 track = AudioTrack.Builder()
                     .setAudioAttributes(AudioOutputs.MediaAttributes)
                     .setAudioFormat(attr.format)
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setBufferSizeInBytes(maxOf(minimum * 2, rate / 5 * frameBytes))
+                    .setBufferSizeInBytes(maxOf(minimum * 2, rate / 2 * frameBytes))
                     .build()
                 if (track.state != AudioTrack.STATE_INITIALIZED || !track.setPreferredDevice(device) ||
                     track.sampleRate != rate || track.audioFormat != attr.format.encoding || track.channelCount != channels
@@ -142,7 +185,7 @@ internal class MixerPass private constructor(
                 }
                 // the dac owns the volume here; our track stays at full so not one sample is scaled
                 track.setVolume(1f)
-                return MixerPass(audio, device, attr, track, bits)
+                return MixerPass(audio, device, attr, track, bits, startDb)
             } catch (error: Exception) {
                 runCatching { track?.release() }
                 runCatching { audio.clearPreferredMixerAttributes(AudioOutputs.MediaAttributes, device) }

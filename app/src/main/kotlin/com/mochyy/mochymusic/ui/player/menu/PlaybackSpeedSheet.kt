@@ -20,8 +20,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +50,9 @@ import dagger.hilt.android.EntryPointAccessors
 import kotlin.math.abs
 import kotlin.math.log2
 import com.mochyy.mochymusic.ui.component.RemoteFocus
+import com.mochyy.mochymusic.ui.component.sheetHandleRoom
+import com.mochyy.mochymusic.ui.theme.CircleShape
+import com.mochyy.mochymusic.ui.theme.RoundedCornerShape
 
 private val CardSurface = MenuRowSurface
 
@@ -112,12 +113,13 @@ fun PlaybackSpeedSheet(onDismiss: () -> Unit) {
                 .weight(1f, fill = false)
                 // the full video mode's card is only as tall as the phone is wide, so the sliders scroll there
                 .verticalScroll(rememberScrollState())
+                .padding(top = sheetHandleRoom())
                 .padding(horizontal = 24.dp)
                 .padding(top = 10.dp, bottom = 28.dp)
         ) {
             Spacer(modifier = Modifier.height(22.dp))
             Text(
-                text = "Playback speed and tempo",
+                text = stringResource(R.string.ps_speed_title),
                 color = Color.White,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -125,13 +127,13 @@ fun PlaybackSpeedSheet(onDismiss: () -> Unit) {
             Spacer(modifier = Modifier.height(18.dp))
 
             ValueSlider(
-                label = "Speed",
+                label = stringResource(R.string.ps_speed_speed),
                 value = speed.floatValue,
                 onValueChange = { speed.floatValue = it; apply() },
             )
             Spacer(modifier = Modifier.height(14.dp))
             ValueSlider(
-                label = "Pitch",
+                label = stringResource(R.string.ps_speed_pitch),
                 value = pitch.floatValue,
                 onValueChange = { pitch.floatValue = it; apply() },
             )
@@ -156,7 +158,7 @@ fun PlaybackSpeedSheet(onDismiss: () -> Unit) {
                     .padding(vertical = 14.dp)
             ) {
                 Text(
-                    text = "RESET TO NORMAL",
+                    text = stringResource(R.string.ps_speed_reset),
                     color = Color.White,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,

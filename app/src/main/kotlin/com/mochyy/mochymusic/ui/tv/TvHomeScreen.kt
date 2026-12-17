@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,7 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
-import com.music.innertube.models.YTItem
+import com.mochyy.mochymusic.module.catalog.CatalogItem
 import com.mochyy.mochymusic.LocalDatabase
 import com.mochyy.mochymusic.LocalPlayerConnection
 import com.mochyy.mochymusic.R
@@ -114,7 +115,7 @@ private sealed interface TvHomeRow {
     val key: String
     val title: String
 
-    data class Online(override val key: String, override val title: String, val items: List<YTItem>) : TvHomeRow
+    data class Online(override val key: String, override val title: String, val items: List<CatalogItem>) : TvHomeRow
     data class Library(override val key: String, override val title: String, val items: List<LocalItem>) : TvHomeRow
 }
 
@@ -282,7 +283,7 @@ private fun TvHeroText(
                     is TvHeroCard.Pick -> {
                         val label = shown.item.label(isPlaying())
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(label.text, style = TvText.Sub.copy(color = Color(0xFFD0D0D0), fontSize = 12.sp))
+                            Text(if (label.textRes != 0) stringResource(label.textRes) else label.text, style = TvText.Sub.copy(color = Color(0xFFD0D0D0), fontSize = 12.sp))
                             label.subject?.let { subject ->
                                 Spacer(Modifier.width(6.dp))
                                 label.coverUrl?.let {
@@ -379,6 +380,7 @@ private fun rememberHomeRows(viewModel: HomeViewModel, keepListening: List<Local
         HomeCategory.Kind.MoreLikeArtist to stringResource(R.string.home_more_like),
         HomeCategory.Kind.YourGenre to stringResource(R.string.home_because_you_listen_to),
         HomeCategory.Kind.NewGenre to stringResource(R.string.home_try_something_new),
+        HomeCategory.Kind.ServiceShelf to stringResource(R.string.home_service_for_you),
     )
     val newFromArtists = stringResource(R.string.home_new_from_your_artists)
 
@@ -388,15 +390,15 @@ private fun rememberHomeRows(viewModel: HomeViewModel, keepListening: List<Local
             fun addCategories(count: Int = 1) = repeat(count) {
                 val category = pending.removeFirstOrNull() ?: return@repeat
                 val title = when (category.kind) {
-                    HomeCategory.Kind.NewFromArtists -> newFromArtists
-                    else -> labels[category.kind]?.let { "$it · ${category.title}" } ?: category.title
+                    HomeCategory.Kind.NewFromArtists -> category.label?.let { "$it · $newFromArtists" } ?: newFromArtists
+                    else -> (category.label ?: labels[category.kind])?.let { "$it · ${category.title}" } ?: category.title
                 }
                 if (category.items.isNotEmpty()) add(TvHomeRow.Online("category_${category.id}", title, category.items))
             }
             fun addLocal(key: String, title: String, items: List<LocalItem>?) {
                 if (!items.isNullOrEmpty()) add(TvHomeRow.Library(key, title, items))
             }
-            fun addOnline(key: String, title: String, items: List<YTItem>?) {
+            fun addOnline(key: String, title: String, items: List<CatalogItem>?) {
                 if (!items.isNullOrEmpty()) add(TvHomeRow.Online(key, title, items))
             }
 
@@ -478,7 +480,7 @@ internal fun TvLocalShelf(title: String, items: List<LocalItem>, onFocused: ((Lo
                 contentPadding = PaddingValues(start = TvSpace.Start, end = TvSpace.End, top = 10.dp, bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                items(items, key = { it.id }, contentType = { it::class.simpleName }) { item ->
+                itemsIndexed(items, key = { index, item -> "${item.id}#$index" }, contentType = { _, item -> item::class.simpleName }) { _, item ->
                     TvItemCard(
                         title = item.title,
                         subtitle = item.tvSubtitle(),

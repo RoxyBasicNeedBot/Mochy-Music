@@ -21,7 +21,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -29,6 +28,7 @@ import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +47,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
@@ -81,7 +82,7 @@ import com.mochyy.mochymusic.ui.component.detail.PlaylistModeBar
 import com.mochyy.mochymusic.ui.component.detail.PlaylistSearchBar
 import com.mochyy.mochymusic.ui.component.detail.PlaylistSelectTick
 import com.mochyy.mochymusic.ui.component.detail.PlaylistTrackRow
-import com.mochyy.mochymusic.ui.component.detail.featuredArtistsOf
+import com.mochyy.mochymusic.ui.component.detail.rememberFeaturedArtists
 import com.mochyy.mochymusic.ui.component.detail.playlistCoverHeight
 import com.mochyy.mochymusic.ui.component.librarySwipeAction
 import com.mochyy.mochymusic.ui.component.queueSwipeAction
@@ -91,11 +92,12 @@ import com.mochyy.mochymusic.ui.menu.AlbumMenu
 import com.mochyy.mochymusic.ui.menu.SelectionSongMenu
 import com.mochyy.mochymusic.ui.menu.SongMenu
 import com.mochyy.mochymusic.ui.menu.YouTubeAlbumMenu
+import com.mochyy.mochymusic.ui.theme.RoundedCornerShape
 import com.mochyy.mochymusic.ui.utils.backToMain
 import com.mochyy.mochymusic.utils.makeTimeString
 import com.mochyy.mochymusic.utils.rememberPreference
 import com.mochyy.mochymusic.viewmodels.AlbumViewModel
-import com.music.innertube.models.AlbumItem
+import com.mochyy.mochymusic.module.catalog.AlbumItem
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -110,8 +112,9 @@ fun AlbumScreen(
     val haptic = LocalHapticFeedback.current
     val playerConnection = LocalPlayerConnection.current ?: return
 
-    val isPlaying by playerConnection.isEffectivelyPlaying.collectAsState()
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    // keep playback flows as state holders so track changes only recompose the header and matching row
+    val isPlayingState = playerConnection.isEffectivelyPlaying.collectAsState()
+    val mediaMetadataState = playerConnection.mediaMetadata.collectAsState()
 
     val playlistId by viewModel.playlistId.collectAsState()
     val albumWithSongs by viewModel.albumWithSongs.collectAsState()
@@ -181,12 +184,25 @@ fun AlbumScreen(
 
     val lazyListState = rememberLazyListState()
     val revealSeen = rememberRevealSeenState()
+    var tracksReady by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!tracksReady) {
+            androidx.compose.runtime.withFrameNanos { }
+            tracksReady = true
+        }
+    }
     val album = albumWithSongs
     val totalSeconds = remember(filteredSongs) { filteredSongs.sumOf { it.song.duration } }
-    val featuredArtists = remember(filteredSongs) {
-        featuredArtistsOf(filteredSongs.flatMap { it.artists }, id = { it.id }, name = { it.name })
-    }
+    val featuredArtists = rememberFeaturedArtists(filteredSongs, { filteredSongs.flatMap { it.artists } }, id = { it.id }, name = { it.name })
     val mainArtistName = album?.artists?.firstOrNull()?.name
+    // the shelves are built outside composition, so their titles are read here first
+    val moreByArtistTitle = if (mainArtistName != null) {
+        stringResource(R.string.album_more_by_artist, mainArtistName)
+    } else {
+        stringResource(R.string.album_more_by_this_artist)
+    }
+    val otherVersionsTitle = stringResource(R.string.album_other_versions)
+    val releasesForYouTitle = stringResource(R.string.album_releases_for_you)
 
     fun play(startIndex: Int = 0, shuffled: Boolean = false) {
         val current = album ?: return
@@ -262,19 +278,19 @@ fun AlbumScreen(
         }
 
         if (!isSearching) item(key = "album_header", contentType = "header") {
-            // read here, not at the top of the screen: a track change then only redraws the header
-            val isThisAlbum = mediaMetadata?.album?.id == album.album.id
+            val isThisAlbum = mediaMetadataState.value?.album?.id == album.album.id
+            val isPlaying = isPlayingState.value
             PlaylistHeader(
                 onSearchClick = { isSearching = true },
                 title = album.album.title,
                 creators = album.artists.map { CreatorUi(name = it.name, avatarUrl = it.thumbnailUrl, artistId = it.id) },
-                // the description takes the stats' place, and the stats move under it
                 description = description?.takeIf { it.isNotBlank() },
                 stats = albumStats(
                     year = album.album.year,
-                    songCount = filteredSongs.size,
+                    songCountText = pluralStringResource(R.plurals.n_song, filteredSongs.size, filteredSongs.size),
                     totalSeconds = totalSeconds,
                     explicit = album.album.explicit,
+                    explicitTag = stringResource(R.string.album_explicit_tag),
                     format = format?.let { f ->
                         val codec = f.codecs.substringBefore('.').uppercase().ifBlank { null }
                         listOfNotNull(codec, (f.bitrate / 1000).takeIf { it > 0 }?.let { "$it kbps" }).joinToString(" ")
@@ -283,7 +299,7 @@ fun AlbumScreen(
                 isPlaying = isThisAlbum && isPlaying,
                 onPlayClick = {
                     when {
-                        isThisAlbum && isPlaying -> playerConnection.player.pause()
+                        isThisAlbum && isPlayingState.value -> playerConnection.player.pause()
                         isThisAlbum -> playerConnection.player.play()
                         else -> play()
                     }
@@ -295,6 +311,8 @@ fun AlbumScreen(
             )
         }
 
+        if (!tracksReady) return@PlaylistDetailScaffold
+
         itemsIndexed(
             items = shownSongs,
             key = { _, song -> song.id },
@@ -303,29 +321,33 @@ fun AlbumScreen(
             val onCheckedChange: (Boolean) -> Unit = {
                 if (it) selection.add(song.id) else selection.remove(song.id)
             }
+            val subtitle = remember(song.id, song.artists, song.song.duration) {
+                "${song.artists.joinToString { it.name }} • ${makeTimeString(song.song.duration * 1000L)}"
+            }
             SongSwipeBox(
                 modifier = Modifier.animateItem(),
                 enabled = !inSelectMode,
                 library = { librarySwipeAction(song.song) },
                 queue = { queueSwipeAction { song.toMediaItem() } },
             ) {
-                val active = song.id == mediaMetadata?.id
+                val active by remember(song.id) { derivedStateOf { song.id == mediaMetadataState.value?.id } }
                 PlaylistTrackRow(
                     thumbnailUrl = song.song.thumbnailUrl,
                     songId = song.id,
                     title = song.song.title,
-                    subtitle = "${song.artists.joinToString { it.name }} • ${makeTimeString(song.song.duration * 1000L)}",
+                    subtitle = subtitle,
                     isActive = active,
-                    isPlaying = active && isPlaying,
+                    isPlaying = active && isPlayingState.value,
                     modifier = Modifier.revealOnAppear(
                         key = "track_${song.id}",
                         seenState = revealSeen,
-                        delayMillis = minOf(position, 8) * 28,
+                        delayMillis = if (position < 9) position * 28 else 0,
+                        skipNow = { lazyListState.isScrollInProgress },
                     ),
                     onClick = {
                         if (inSelectMode) {
                             onCheckedChange(song.id !in selection)
-                        } else if (song.id == mediaMetadata?.id) {
+                        } else if (song.id == mediaMetadataState.value?.id) {
                             playerConnection.togglePlayPause()
                         } else {
                             // the index in the whole album, which hidden songs may have shifted
@@ -384,7 +406,7 @@ fun AlbumScreen(
 
         albumShelf(
             key = "more_by_artist",
-            title = if (mainArtistName != null) "More by $mainArtistName" else "More by this artist",
+            title = moreByArtistTitle,
             albums = moreByArtist,
             onTitleClick = album.artists.firstOrNull()?.id?.let { id -> { navController.navigate("artist/$id") } },
             navController = navController,
@@ -397,7 +419,7 @@ fun AlbumScreen(
         )
         albumShelf(
             key = "other_versions",
-            title = "Other versions",
+            title = otherVersionsTitle,
             albums = otherVersions,
             navController = navController,
             onLongClick = { item ->
@@ -409,7 +431,7 @@ fun AlbumScreen(
         )
         albumShelf(
             key = "releases_for_you",
-            title = "Releases for you",
+            title = releasesForYouTitle,
             albums = releasesForYou,
             navController = navController,
             onLongClick = { item ->
@@ -427,14 +449,14 @@ fun AlbumScreen(
 }
 
 /** "2016 · 14 songs · 52m · Explicit · OPUS 160 kbps" */
-private fun albumStats(year: Int?, songCount: Int, totalSeconds: Int, explicit: Boolean, format: String?): String {
+private fun albumStats(year: Int?, songCountText: String, totalSeconds: Int, explicit: Boolean, explicitTag: String, format: String?): String {
     val hours = totalSeconds / 3600
     val minutes = (totalSeconds % 3600) / 60
     return listOfNotNull(
         year?.toString(),
-        "$songCount ${if (songCount == 1) "song" else "songs"}",
+        songCountText,
         (if (hours > 0) "${hours}h ${minutes}m" else "${minutes}m").takeIf { totalSeconds > 0 },
-        "Explicit".takeIf { explicit },
+        explicitTag.takeIf { explicit },
         format?.ifBlank { null },
     ).joinToString(" · ")
 }
@@ -493,7 +515,7 @@ private fun AlbumRetry(onRetry: () -> Unit) {
             .padding(top = 24.dp)
     ) {
         Text(
-            text = "Couldn't load this album. Tap to try again",
+            text = stringResource(R.string.album_load_failed),
             style = PlaylistStatsStyle,
             color = Color.White.copy(alpha = 0.7f),
             modifier = Modifier

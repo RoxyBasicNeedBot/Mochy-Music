@@ -22,7 +22,9 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import androidx.media3.exoplayer.source.MediaSource
@@ -31,6 +33,7 @@ import com.mochyy.mochymusic.constants.VideoQuality
 import com.mochyy.mochymusic.utils.VideoStreams
 import com.mochyy.mochymusic.utils.VideoTrack
 import com.mochyy.mochymusic.utils.followAppProxy
+import com.mochyy.mochymusic.utils.videoLines
 import okhttp3.OkHttpClient
 import kotlin.math.abs
 
@@ -59,6 +62,18 @@ private const val MaxBufferMs = 40_000
 private const val BufferToStartMs = 800
 private const val BufferToResumeMs = 1_600
 
+// auto drops a size when the decoder throws away this many frames within the window, before a weak phone lags the whole app
+private const val DroppedFramesToStepDown = 20
+private const val DroppedWindowMs = 8_000L
+
+// remembers a lowered cap across songs for this run once a phone's video decoder falls behind
+private object AdaptiveVideoCap {
+    @Volatile var maxLines: Int = Int.MAX_VALUE
+}
+
+// auto never steps below this, a smaller picture than that isn't worth showing
+private const val SmallestStepDown = 360
+
 private val ManifestUri: Uri = Uri.parse("https://www.youtube.com/mochy-video.mpd")
 
 // the youtube video's own thread: building, loading and letting go of a player never lands on a frame
@@ -66,13 +81,9 @@ private object YouTubeVideoThread {
     val handler: Handler by lazy { Handler(HandlerThread("YouTubeVideo").apply { start() }.looper) }
 }
 
-// one http client for every video, through the same proxy as the music
+// one http client for every video, through the shared proxy pool and dispatcher
 private object YouTubeVideoHttp {
-    val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .followAppProxy()
-            .build()
-    }
+    val client: OkHttpClient get() = com.mochyy.mochymusic.utils.AppProxy.sharedClient
 }
 
 // one youtube video playing without sound, kept in step with the song; the main thread only reads its state and posts to it
@@ -86,8 +97,8 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
     var isStalled by mutableStateOf(false)
         private set
 
-    // the short side of the picture playing right now, for "Auto (720p)"
-    var playingShortSide by mutableIntStateOf(0)
+    // the size playing right now by youtube's name for it, for "Auto · 720p"
+    var playingLines by mutableIntStateOf(0)
         private set
 
     var aspect by mutableFloatStateOf(0f)
@@ -97,7 +108,7 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
     var failures by mutableIntStateOf(0)
         private set
 
-    // the short sides this video comes in, biggest first
+    // the sizes this video comes in (1080 for 1080p), biggest first
     var sizes by mutableStateOf(emptyList<Int>())
         private set
 
@@ -115,11 +126,17 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
     private val textures = ArrayList<SurfaceTexture>()
     private val surfaces = HashMap<SurfaceTexture, Surface>()
     private var owner: SurfaceTexture? = null
+
+    // the surface the picture goes to now, for reading its colours off the main thread
+    @Volatile var frameSurface: Surface? = null
+        private set
     private var streams: VideoStreams? = null
     private var quality = VideoQuality.AUTO
     private var autoCap = 1080
+    // the biggest size this device's decoder kept up with, lowered when it fails or drops frames on auto
+    private var decoderCap = AdaptiveVideoCap.maxLines
     // the size a whole-file video was loaded at; 0 when the player picks sizes itself
-    private var wholeFileSide = 0
+    private var wholeFileLines = 0
     // h264 or the vp9/av1 family past 1080p, whichever the loaded source was built from
     private var loadedFamily: List<VideoTrack>? = null
     private var seekStartedAt = 0L
@@ -147,15 +164,25 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width <= 0 || videoSize.height <= 0) return
             val ratio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
-            val side = minOf(videoSize.width, videoSize.height)
+            val lines = streams?.let { s -> (s.tracks + s.sharpTracks).firstOrNull { it.width == videoSize.width && it.height == videoSize.height } }
+                ?.lines ?: videoLines(videoSize.width, videoSize.height)
             main.post {
                 aspect = ratio
-                playingShortSide = side
+                playingLines = lines
             }
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            // fresh links won't help a decoder that can't take this size, a smaller one usually plays
+            if (isDecoderError(error) && stepDown()) return
             main.post { failures += 1 }
+        }
+    }
+
+    private val frameWatch = object : AnalyticsListener {
+        // media3 reports drops in batches with the time they piled up over, so a batch this big this fast is a decoder falling behind, not a hiccup
+        override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+            if (droppedFrames >= DroppedFramesToStepDown && elapsedMs in 1..DroppedWindowMs) stepDown()
         }
     }
 
@@ -184,8 +211,8 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
         applyQuality(p)
         val s = streams ?: return@post
         // a whole-file video can't change size by itself, nor can a manifest change codec: load the other one right where the picture is
-        val otherFamily = s.tracksFor(capShortSide()) !== loadedFamily
-        if (otherFamily || (wholeFileSide != 0 && s.trackFor(capShortSide())?.shortSide != wholeFileSide)) {
+        val otherFamily = s.tracksFor(capLines()) !== loadedFamily
+        if (otherFamily || (wholeFileLines != 0 && s.trackFor(capLines())?.lines != wholeFileLines)) {
             seekStartedAt = SystemClock.elapsedRealtime()
             p.setMediaSource(mediaSourceFor(s), p.currentPosition)
             p.prepare()
@@ -214,6 +241,7 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
             if (next != null) showOn(next) else {
                 surface?.let { player?.clearVideoSurface(it) }
                 owner = null
+                frameSurface = null
             }
         }
         surface?.release()
@@ -222,11 +250,14 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
 
     private fun showOn(texture: SurfaceTexture) {
         owner = texture
+        frameSurface = surfaces[texture]
         surfaces[texture]?.let { player?.setVideoSurface(it) }
     }
 
     internal fun release() = handler.post {
         released = true
+        frameSurface = null
+        player?.removeAnalyticsListener(frameWatch)
         player?.removeListener(listener)
         player?.release()
         player = null
@@ -237,31 +268,64 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
     }
 
     private fun buildPlayer(): ExoPlayer =
-        ExoPlayer.Builder(appContext)
+        // a hardware decoder that won't start (busy, or this tv's can't take the stream) hands over to the next one, it used to leave the ring spinning for good
+        ExoPlayer.Builder(appContext, DefaultRenderersFactory(appContext).setEnableDecoderFallback(true))
             .setLooper(handler.looper)
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     .setBufferDurationsMs(MinBufferMs, MaxBufferMs, BufferToStartMs, BufferToResumeMs)
+                    .setTargetBufferBytes(12 * 1024 * 1024)
                     .build()
             )
             .build()
             .apply {
                 volume = 0f
+                // keep 24/30fps video covers from forcing 90hz and 120hz displays down to 30hz or 60hz
+                setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                 // a video shorter than the song starts over rather than freezing on its last frame
                 repeatMode = Player.REPEAT_MODE_ONE
                 videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
                 owner?.let { surfaces[it] }?.let(::setVideoSurface)
                 addListener(listener)
+                addAnalyticsListener(frameWatch)
             }
 
-    private fun capShortSide() = if (quality == VideoQuality.AUTO) autoCap else quality.shortSide
+    private fun capLines() = minOf(decoderCap, if (quality == VideoQuality.AUTO) autoCap else quality.shortSide)
+
+    private fun isDecoderError(error: PlaybackException) = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+        error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+
+    // one size down from what's playing, picked up where the picture was; false with nothing smaller to go to
+    private fun stepDown(): Boolean {
+        val p = player ?: return false
+        val s = streams ?: return false
+        val playing = s.trackFor(capLines())?.lines ?: return false
+        val smaller = s.sizes.filter { it in SmallestStepDown until playing }.maxOrNull() ?: return false
+        // a size the user picked stays theirs unless the decoder can't play it at all
+        if (quality != VideoQuality.AUTO && p.playerError == null) return false
+        decoderCap = smaller
+        if (smaller < AdaptiveVideoCap.maxLines) AdaptiveVideoCap.maxLines = smaller
+        applyQuality(p)
+        // a manifest drops the size by itself on the new cap; a failed player, a whole file or another codec has to load again
+        if (p.playerError != null || wholeFileLines != 0 || s.tracksFor(capLines()) !== loadedFamily) {
+            seekStartedAt = SystemClock.elapsedRealtime()
+            p.setMediaSource(mediaSourceFor(s), p.currentPosition.coerceAtLeast(0L))
+            p.prepare()
+        }
+        return true
+    }
 
     private fun applyQuality(p: ExoPlayer) {
         val s = streams ?: return
-        val cap = capShortSide()
-        val landscape = s.tracks.lastOrNull()?.let { it.width >= it.height } ?: true
+        // the biggest track the pick allows is the cap, by its own width and height, since a wide 1080p is only 800 tall
+        val top = s.trackFor(capLines())
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-            .setMaxVideoSize(if (landscape) Int.MAX_VALUE else cap, if (landscape) cap else Int.MAX_VALUE)
+            .setMaxVideoSize(top?.width ?: Int.MAX_VALUE, top?.height ?: Int.MAX_VALUE)
+            // exoplayer drops every size bigger than the screen by itself, so a 1080p phone never played 1440p or 4k
+            .clearViewportSizeConstraints()
             // a picked size stays put; auto is free to drop when the connection slows and climb back after
             .setForceHighestSupportedBitrate(quality != VideoQuality.AUTO)
             .build()
@@ -269,19 +333,19 @@ class YouTubeVideoSession internal constructor(context: Context, val videoId: St
 
     private fun mediaSourceFor(s: VideoStreams): MediaSource {
         val dataSource = OkHttpDataSource.Factory(YouTubeVideoHttp.client).setDefaultRequestProperties(s.headers)
-        val family = s.tracksFor(capShortSide())
+        val family = s.tracksFor(capLines())
         loadedFamily = family
         val manifest = VideoDash.manifest(family, s.durationMs)?.let { xml ->
             runCatching { DashManifestParser().parse(ManifestUri, xml.byteInputStream()) }.getOrNull()
         }
         if (manifest != null) {
-            wholeFileSide = 0
+            wholeFileLines = 0
             val item = MediaItem.Builder().setUri(ManifestUri).setMimeType(MimeTypes.APPLICATION_MPD).build()
             return DashMediaSource.Factory(dataSource).createMediaSource(manifest, item)
         }
         // youtube only serves this one whole: one size, picked by the quality setting
-        val track = s.trackFor(capShortSide()) ?: s.tracks.first()
-        wholeFileSide = track.shortSide
+        val track = s.trackFor(capLines()) ?: s.tracks.first()
+        wholeFileLines = track.lines
         return ProgressiveMediaSource.Factory(dataSource).createMediaSource(MediaItem.fromUri(track.url))
     }
 
@@ -342,6 +406,10 @@ object YouTubeVideoSessions {
     private val entries = HashMap<String, Entry>()
     private val main = Handler(Looper.getMainLooper())
 
+    // the video a view is showing right now, so the player's menu only offers its quality while one plays
+    var showing by mutableStateOf<YouTubeVideoSession?>(null)
+        private set
+
     fun acquire(context: Context, videoId: String): YouTubeVideoSession {
         // only one video plays at a time: one left waiting for a hand-over that didn't come goes as another starts
         entries.entries.removeAll { (id, other) ->
@@ -356,6 +424,7 @@ object YouTubeVideoSessions {
         entry.pendingRelease?.let(main::removeCallbacks)
         entry.pendingRelease = null
         entry.users += 1
+        showing = entry.session
         return entry.session
     }
 
@@ -363,6 +432,7 @@ object YouTubeVideoSessions {
         val entry = entries[session.videoId]?.takeIf { it.session === session } ?: return
         entry.users -= 1
         if (entry.users > 0) return
+        if (showing === session) showing = null
         val drop = Runnable {
             if (entry.users == 0 && entries[session.videoId] === entry) {
                 entries.remove(session.videoId)
@@ -371,5 +441,21 @@ object YouTubeVideoSessions {
         }
         entry.pendingRelease = drop
         main.postDelayed(drop, LingerMs)
+    }
+
+    // frees lingering video players straight away when the ui hides instead of waiting out the hand-over window
+    fun releaseIdle() {
+        main.post {
+            entries.entries.removeAll { (_, entry) ->
+                val idle = entry.users <= 0
+                if (idle) {
+                    entry.pendingRelease?.let(main::removeCallbacks)
+                    entry.pendingRelease = null
+                    if (showing === entry.session) showing = null
+                    entry.session.release()
+                }
+                idle
+            }
+        }
     }
 }

@@ -33,7 +33,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,7 +58,6 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.media3.exoplayer.offline.Download
 import androidx.navigation.NavController
 import com.mochyy.mochymusic.LocalDatabase
-import com.mochyy.mochymusic.LocalDownloadUtil
 import com.mochyy.mochymusic.LocalPlayerAwareWindowInsets
 import com.mochyy.mochymusic.LocalPlayerConnection
 import com.mochyy.mochymusic.R
@@ -76,7 +74,7 @@ import com.mochyy.mochymusic.ui.component.detail.PlaylistInset
 import com.mochyy.mochymusic.ui.component.librarySwipeAction
 import com.mochyy.mochymusic.ui.component.queueSwipeAction
 import com.mochyy.mochymusic.ui.component.detail.CreatorUi
-import com.mochyy.mochymusic.ui.component.detail.featuredArtistsOf
+import com.mochyy.mochymusic.ui.component.detail.rememberFeaturedArtists
 import com.mochyy.mochymusic.ui.component.detail.FeaturedArtistsRow
 import com.mochyy.mochymusic.ui.component.detail.PlaylistDetailScaffold
 import com.mochyy.mochymusic.ui.component.detail.PlaylistEndOfLine
@@ -98,11 +96,11 @@ import com.mochyy.mochymusic.ui.menu.toggleSavedPlaylist
 import com.mochyy.mochymusic.ui.utils.backToMain
 import com.mochyy.mochymusic.utils.makeTimeString
 import com.mochyy.mochymusic.viewmodels.OnlinePlaylistViewModel
-import com.music.innertube.models.AlbumItem
-import com.music.innertube.models.ArtistItem
-import com.music.innertube.models.PlaylistItem
-import com.music.innertube.models.SongItem
-import com.music.innertube.models.WatchEndpoint
+import com.mochyy.mochymusic.module.catalog.AlbumItem
+import com.mochyy.mochymusic.module.catalog.ArtistItem
+import com.mochyy.mochymusic.module.catalog.PlaylistItem
+import com.mochyy.mochymusic.module.catalog.SongItem
+import com.mochyy.mochymusic.module.catalog.WatchEndpoint
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -118,9 +116,10 @@ fun OnlinePlaylistScreen(
     val playerConnection = LocalPlayerConnection.current ?: return
     val coroutineScope = rememberCoroutineScope()
 
-    val isPlaying by playerConnection.isEffectivelyPlaying.collectAsState()
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
-    val queueTitle by playerConnection.queueTitle.collectAsState()
+    // read playback states only in the header and track rows so song changes skip recomposing the screen
+    val isPlayingState = playerConnection.isEffectivelyPlaying.collectAsState()
+    val mediaMetadataState = playerConnection.mediaMetadata.collectAsState()
+    val queueTitleState = playerConnection.queueTitle.collectAsState()
 
     val playlist by viewModel.playlist.collectAsState()
     val songs by viewModel.playlistSongs.collectAsState()
@@ -135,28 +134,8 @@ fun OnlinePlaylistScreen(
 
     var isSearching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
-    val downloadUtil = LocalDownloadUtil.current
 
-    var downloadState by remember { mutableIntStateOf(Download.STATE_STOPPED) }
-
-    LaunchedEffect(songs) {
-        if (songs.isEmpty()) return@LaunchedEffect
-        downloadUtil.downloads.collect { downloads ->
-            downloadState =
-                if (songs.all { downloads[it.id]?.state == Download.STATE_COMPLETED }) {
-                    Download.STATE_COMPLETED
-                } else if (songs.all {
-                        downloads[it.id]?.state == Download.STATE_QUEUED ||
-                                downloads[it.id]?.state == Download.STATE_DOWNLOADING ||
-                                downloads[it.id]?.state == Download.STATE_COMPLETED
-                    }
-                ) {
-                    Download.STATE_DOWNLOADING
-                } else {
-                    Download.STATE_STOPPED
-                }
-        }
-    }
+    val downloadState = rememberSongsDownloadState(remember(songs) { songs.map { it.id } })
 
     val filteredSongs = remember(songs, query) {
         if (query.text.isEmpty()) songs.mapIndexed { i, s -> i to s }
@@ -186,8 +165,11 @@ fun OnlinePlaylistScreen(
     }
 
     LaunchedEffect(filteredSongs) {
+        if (selection.isEmpty()) return@LaunchedEffect
+        val validIds = HashSet<String>(filteredSongs.size)
+        filteredSongs.forEach { validIds.add(it.second.id) }
         selection.fastForEachReversed { songId ->
-            if (filteredSongs.find { it.second.id == songId } == null) {
+            if (songId !in validIds) {
                 selection.remove(songId)
             }
         }
@@ -204,9 +186,7 @@ fun OnlinePlaylistScreen(
 
     val coverUrl = playlist?.thumbnail ?: songs.firstOrNull { !it.thumbnail.isNullOrEmpty() }?.thumbnail
     val totalSeconds = remember(songs) { songs.sumOf { it.duration ?: 0 } }
-    val featuredArtists = remember(songs) {
-        featuredArtistsOf(songs.flatMap { it.artists }, id = { it.id }, name = { it.name })
-    }
+    val featuredArtists = rememberFeaturedArtists(songs, { songs.flatMap { it.artists } }, id = { it.id }, name = { it.name })
 
     PlaylistDetailScaffold(
         sharedElementKey = "playlist-${viewModel.playlistId}",
@@ -289,7 +269,7 @@ fun OnlinePlaylistScreen(
         if (!isSearching) {
             item(key = "playlist_header") {
                 // read here, not at the top of the screen: a new queue then only redraws the header
-                val isThisQueue = queueTitle == currentPlaylist.title
+                val isThisQueue = queueTitleState.value == currentPlaylist.title
                 val isEditableRemote = currentPlaylist.id == "LM" || currentPlaylist.isEditable
                 PlaylistHeader(
                     onSearchClick = { isSearching = true },
@@ -298,7 +278,7 @@ fun OnlinePlaylistScreen(
                         currentPlaylist.author?.let { CreatorUi(name = it.name, artistId = it.id) }
                     ),
                     stats = playlistStats(context.resources.getQuantityString(R.plurals.n_song, songs.size, songs.size), totalSeconds),
-                    isPlaying = isThisQueue && isPlaying,
+                    isPlaying = isThisQueue && isPlayingState.value,
                     onPlayClick = {
                         if (isThisQueue) {
                             playerConnection.togglePlayPause()
@@ -340,29 +320,34 @@ fun OnlinePlaylistScreen(
                 if (it) selection.add(songItem.id) else selection.remove(songItem.id)
             }
 
+            val subtitle = remember(songItem.id, songItem.artists, songItem.duration) {
+                "${songItem.artists.joinToString { it.name }} • ${makeTimeString(songItem.duration?.times(1000L))}"
+            }
+
             SongSwipeBox(
                 modifier = Modifier.animateItem(),
                 enabled = !inSelectMode,
                 library = { librarySwipeAction(songItem) },
                 queue = { queueSwipeAction { songItem.toMediaItem() } },
             ) {
-                val active = mediaMetadata?.id == songItem.id
+                val active = mediaMetadataState.value?.id == songItem.id
                 PlaylistTrackRow(
                     thumbnailUrl = songItem.thumbnail,
                     songId = songItem.id,
                     title = songItem.title,
-                    subtitle = "${songItem.artists.joinToString { it.name }} • ${makeTimeString(songItem.duration?.times(1000L))}",
+                    subtitle = subtitle,
                     isActive = active,
-                    isPlaying = active && isPlaying,
+                    isPlaying = active && isPlayingState.value,
                     modifier = Modifier.revealOnAppear(
                         key = "track_${songItem.id}",
                         seenState = revealSeen,
-                        delayMillis = minOf(position, 8) * 28,
+                        delayMillis = if (position < 9) position * 28 else 0,
+                        skipNow = { lazyListState.isScrollInProgress },
                     ),
                     onClick = {
                         if (inSelectMode) {
                             onCheckedChange(songItem.id !in selection)
-                        } else if (songItem.id == mediaMetadata?.id) {
+                        } else if (songItem.id == mediaMetadataState.value?.id) {
                             playerConnection.togglePlayPause()
                         } else {
                             playerConnection.playQueue(
@@ -422,13 +407,12 @@ fun OnlinePlaylistScreen(
             if (relatedItems.isNotEmpty()) {
                 item(key = "related_title") {
                     PlaylistSectionTitle(
-                        title = "Related Playlists",
+                        title = stringResource(R.string.playlist_related),
                         modifier = Modifier.padding(top = 28.dp, bottom = 8.dp),
                     )
                 }
 
-                // Home's cards on the page's own inset: the same corners, type and spacing as
-                // every other row of covers, and each one grows into its page like from Home
+                // home's cards on the page's own inset with the same corners, type and spacing as every other row of covers, and each one grows into its page like from home
                 item(key = "related_items") {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = PlaylistInset),

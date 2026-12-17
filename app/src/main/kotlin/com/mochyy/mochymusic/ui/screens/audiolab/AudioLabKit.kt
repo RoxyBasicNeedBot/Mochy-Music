@@ -49,8 +49,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,6 +58,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,10 +68,12 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -87,21 +88,26 @@ import com.mochyy.mochymusic.ui.component.AppSwitch
 import com.mochyy.mochymusic.ui.component.DefaultPlayerSeekBarSlider
 import com.mochyy.mochymusic.ui.component.LocalNavAnimatedContentScope
 import com.mochyy.mochymusic.ui.component.damageBoundary
+import com.mochyy.mochymusic.ui.component.reveal
+import com.mochyy.mochymusic.ui.theme.CircleShape
 import com.mochyy.mochymusic.ui.theme.InterFontFamily
 import kotlinx.coroutines.flow.first
 import com.mochyy.mochymusic.ui.component.RemoteFocus
+import com.mochyy.mochymusic.ui.theme.LookTheme
+import com.mochyy.mochymusic.ui.theme.RoundedCornerShape
+import com.mochyy.mochymusic.ui.theme.squarable
 
 object LabColors {
-    val Card = Color(0xFF1C1C1E)
-    val Stage = Color(0xFF0E0E10)
-    val StageLine = Color(0xFF2E2E32)
-    val Row = Color(0xFF26262A)
-    val RowSelected = Color(0xFF34343A)
-    val Chip = Color(0xFF232327)
-    val Primary = Color.White
-    val Secondary = Color(0xFF9A9AA0)
-    val Faint = Color(0xFF5C5C63)
-    val Ink = Color(0xFF8A8A92)
+    val Card: Color get() = LookTheme.cardFill(Color(0xFF1C1C1E))
+    val Stage: Color get() = LookTheme.background ?: Color(0xFF0E0E10)
+    val StageLine: Color get() = LookTheme.line ?: Color(0xFF2E2E32)
+    val Row: Color get() = LookTheme.cardFill(Color(0xFF26262A))
+    val RowSelected: Color get() = LookTheme.cardFill(Color(0xFF34343A))
+    val Chip: Color get() = LookTheme.cardFill(Color(0xFF232327))
+    val Primary: Color get() = LookTheme.ink ?: Color.White
+    val Secondary: Color get() = LookTheme.muted ?: Color(0xFF9A9AA0)
+    val Faint: Color get() = LookTheme.muted ?: Color(0xFF5C5C63)
+    val Ink: Color get() = LookTheme.muted ?: Color(0xFF8A8A92)
 
     /** the equalizer's node colours, soft enough to sit on mochy's greys and apart enough to tell */
     val Nodes = listOf(
@@ -119,11 +125,14 @@ fun LabCard(
     padding: Dp = 14.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val shape = RoundedCornerShape(26.dp)
+    val border = LookTheme.border
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(26.dp))
+            .clip(shape)
             .background(LabColors.Card)
+            .then(if (border != null) Modifier.border(border, shape) else Modifier)
             .padding(padding),
         content = content,
     )
@@ -149,35 +158,68 @@ fun LabStage(
     }
 }
 
+// the subtitle is for a live value, like the curve that's on, not a line explaining the switch
 @Composable
 fun LabToggleRow(
     title: String,
-    subtitle: String?,
+    subtitle: String? = null,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     leadingDot: Boolean = false,
+    highlightKey: String? = null,
 ) {
-    val (hideDescriptions) = com.mochyy.mochymusic.utils.rememberPreference(
-        com.mochyy.mochymusic.constants.HideSettingsDescriptionsKey,
-        defaultValue = true,
+    val requester = remember { BringIntoViewRequester() }
+    val settingsScroll = com.mochyy.mochymusic.ui.component.LocalSettingsScroll.current
+    val density = LocalDensity.current
+    val placement = remember { com.mochyy.mochymusic.ui.component.SettingsPlacement() }
+    LaunchedEffect(highlightKey) {
+        if (highlightKey == null) return@LaunchedEffect
+        snapshotFlow { com.mochyy.mochymusic.ui.component.SettingsHighlight.pending }.collect { pending ->
+            if (pending != highlightKey) return@collect
+            com.mochyy.mochymusic.ui.component.SettingsHighlight.pending = null
+            com.mochyy.mochymusic.ui.component.SettingsHighlight.active = highlightKey
+            kotlinx.coroutines.delay(320)
+            val target = placement.coords
+            if (settingsScroll != null && target != null) {
+                settingsScroll.reveal(target, density)
+            } else {
+                requester.bringIntoView()
+            }
+            kotlinx.coroutines.delay(2400)
+            if (com.mochyy.mochymusic.ui.component.SettingsHighlight.active == highlightKey) {
+                com.mochyy.mochymusic.ui.component.SettingsHighlight.active = null
+            }
+        }
+    }
+    val isFlashing = highlightKey != null && com.mochyy.mochymusic.ui.component.SettingsHighlight.active == highlightKey
+    val highlightAlpha by animateFloatAsState(
+        targetValue = if (isFlashing) 1f else 0f,
+        animationSpec = tween(durationMillis = 450),
+        label = "labHighlight",
     )
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .then(if (highlightKey != null) Modifier.bringIntoViewRequester(requester).onPlaced { placement.coords = it } else Modifier)
             .clip(RoundedCornerShape(16.dp))
+            .drawBehind {
+                if (highlightAlpha > 0.01f) {
+                    drawRect(color = Color.White.copy(alpha = 0.16f * highlightAlpha))
+                }
+            }
             .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(horizontal = 6.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (leadingDot) {
-            val dot by animateColorAsState(if (checked) Color.White else Color(0xFFD9D9DE), tween(200), label = "dot")
+            val dot = animateColorAsState(if (checked) Color.White else Color(0xFFD9D9DE), tween(200), label = "dot")
             Box(
                 Modifier
                     .size(20.dp)
                     .clip(CircleShape)
-                    .background(dot)
+                    .drawBehind { drawRect(dot.value) }
             )
             Spacer(Modifier.width(12.dp))
         }
@@ -189,7 +231,7 @@ fun LabToggleRow(
                 fontSize = 15.sp,
                 color = if (enabled) LabColors.Primary else LabColors.Faint,
             )
-            if (subtitle != null && !hideDescriptions) {
+            if (subtitle != null) {
                 Text(
                     text = subtitle,
                     fontFamily = InterFontFamily,
@@ -321,6 +363,7 @@ fun LabChips(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
     onLongPress: ((String) -> Unit)? = null,
+    leading: @Composable RowScope.() -> Unit = {},
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
     Row(
@@ -328,32 +371,38 @@ fun LabChips(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        leading()
         chips.forEach { chip ->
-            val selected = chip.key == selectedKey
-            val bg by animateColorAsState(if (selected) Color.White else LabColors.Chip, tween(180), label = "chipBg")
-            val fg by animateColorAsState(if (selected) Color.Black else Color.White, tween(180), label = "chipFg")
-            val interaction = remember { MutableInteractionSource() }
-            Row(
-                modifier = Modifier
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(19.dp))
-                    .background(bg)
-                    .then(
-                        if (onLongPress != null) Modifier.combinedClickableCompat(
-                            interaction, onClick = { onSelect(chip.key) }, onLongClick = { onLongPress(chip.key) },
-                        ) else Modifier.clickable(interaction, null) { onSelect(chip.key) }
-                    )
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (chip.dot != null) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(chip.dot))
-                    Spacer(Modifier.width(8.dp))
-                }
-                Text(chip.label, fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = fg, maxLines = 1)
-            }
+            // keyed, so taking a chip out of the middle doesn't hand its colour to the one after it
+            key(chip.key) { LabChipPill(chip, chip.key == selectedKey, onSelect, onLongPress) }
         }
         trailing()
+    }
+}
+
+@Composable
+private fun LabChipPill(chip: LabChip, selected: Boolean, onSelect: (String) -> Unit, onLongPress: ((String) -> Unit)?) {
+    val bg by animateColorAsState(if (selected) Color.White else LabColors.Chip, tween(180), label = "chipBg")
+    val fg by animateColorAsState(if (selected) Color.Black else Color.White, tween(180), label = "chipFg")
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        modifier = Modifier
+            .height(38.dp)
+            .clip(RoundedCornerShape(19.dp))
+            .background(bg)
+            .then(
+                if (onLongPress != null) Modifier.combinedClickableCompat(
+                    interaction, onClick = { onSelect(chip.key) }, onLongClick = { onLongPress(chip.key) },
+                ) else Modifier.clickable(interaction, null) { onSelect(chip.key) }
+            )
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (chip.dot != null) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(chip.dot))
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(chip.label, fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = fg, maxLines = 1)
     }
 }
 
@@ -374,6 +423,7 @@ fun LabSegmented(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     height: Dp = 48.dp,
+    bordered: Boolean = true,
 ) {
     BoxWithConstraints(
         modifier = modifier
@@ -381,7 +431,7 @@ fun LabSegmented(
             .height(height)
             .clip(RoundedCornerShape(height / 2))
             .background(LabColors.Card)
-            .border(1.dp, LabColors.StageLine, RoundedCornerShape(height / 2))
+            .then(if (bordered) Modifier.border(1.dp, LabColors.StageLine, RoundedCornerShape(height / 2)) else Modifier)
             .padding(4.dp),
     ) {
         val segment = maxWidth / options.size
@@ -526,8 +576,11 @@ fun LabSelect(
     modifier: Modifier = Modifier,
     mutedIndex: Int = 0,
     maxListHeight: Dp = 264.dp,
+    // a rounder, outline-free field for headers, fully round while closed
+    pill: Boolean = false,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
+    val pillCorner = animateDpAsState(if (open) 16.dp else 20.dp, tween(LabSelectUnrollMs), label = "selectCorner")
     val chevron by animateFloatAsState(if (open) 180f else 0f, spring(dampingRatio = 0.8f, stiffness = 420f), label = "chevron")
     val edge by animateColorAsState(if (open) LabSelectEdgeOpen else LabSelectEdge, tween(180), label = "selectEdge")
     val listScroll = rememberScrollState()
@@ -544,20 +597,32 @@ fun LabSelect(
         bringIntoView.bringIntoView()
     }
 
+    val frame = if (pill) {
+        // the corner is read in the layer, so its ease doesn't recompose the field every frame
+        Modifier
+            .graphicsLayer {
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(pillCorner.value)
+                clip = true
+            }
+            .background(LabSelectColor)
+    } else {
+        Modifier
+            .clip(LabSelectShape)
+            .background(LabSelectColor)
+            .border(1.dp, edge, LabSelectShape)
+    }
     Column(
         modifier
             .fillMaxWidth()
             .bringIntoViewRequester(bringIntoView)
-            .clip(LabSelectShape)
-            .background(LabSelectColor)
-            .border(1.dp, edge, LabSelectShape),
+            .then(frame),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(50.dp)
+                .height(if (pill) 40.dp else 50.dp)
                 .clickable { open = !open }
-                .padding(start = 16.dp, end = 12.dp),
+                .padding(start = if (pill) 14.dp else 16.dp, end = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -639,7 +704,7 @@ private fun LabSelectRow(label: String, picked: Boolean, onClick: () -> Unit) {
 
 private const val LabSelectUnrollMs = 240
 private val LabSelectRowHeight = 44.dp
-private val LabSelectShape = RoundedCornerShape(16.dp)
+private val LabSelectShape by squarable { RoundedCornerShape(16.dp) }
 private val LabSelectColor = Color(0xFF141416)
 private val LabSelectEdge = Color(0xFF2A2A2F)
 private val LabSelectEdgeOpen = Color(0xFF3C3C42)

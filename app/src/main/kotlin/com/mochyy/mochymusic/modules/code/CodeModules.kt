@@ -1,4 +1,4 @@
-// modules that bring their own code in a zip: only an apk signed with mochy's own key gets in, it's copied into the app's files, and its code runs behind the bridge (docs/notes/modules.md)
+// only mochy code loads in this process, community zips share the isolated pack bridge
 
 package com.mochyy.mochymusic.modules.code
 
@@ -14,6 +14,10 @@ import com.mochyy.mochymusic.module.bridge.BridgeOnlyParent
 import com.mochyy.mochymusic.module.bridge.BridgedModule
 import com.mochyy.mochymusic.module.bridge.shared.ModuleBridge
 import com.mochyy.mochymusic.modules.ModuleRegistry
+import com.mochyy.mochymusic.modules.security.ModuleSanitizer
+import com.mochyy.mochymusic.modules.pack.MochyPackManager
+import com.mochyy.mochymusic.modules.pack.sandbox.PackSandbox
+import com.mochyy.mochymusic.modules.security.UnverifiedCode
 import dalvik.system.DexClassLoader
 import timber.log.Timber
 import java.io.File
@@ -24,64 +28,135 @@ import java.util.zip.ZipInputStream
 
 internal object CodeModules {
 
-    /** a module running from its zip's code, and the folder that code sits in */
-    class Loaded(val module: BridgedModule, val folder: String)
+    /** a module running from its zip's code, the folder that code sits in, and whether it's signed like mochy */
+    class Loaded(val module: BridgedModule, val folder: String, val verified: Boolean)
 
     /** copies the apk at [path] in the zip out to the cache to be checked; null when it isn't there or is too big */
     fun extract(context: Context, uri: Uri, path: String): File? {
-        val dir = File(context.cacheDir, "code_check").apply {
-            deleteRecursively()
-            mkdirs()
-        }
-        val target = File(dir, "module.apk")
+        val dir = File(context.cacheDir, "code_check").apply { mkdirs() }
         context.contentResolver.openInputStream(uri)?.use { raw ->
             ZipInputStream(raw.buffered()).use { zip ->
                 generateSequence { zip.nextEntry }.take(MaxZipEntries).firstOrNull { !it.isDirectory && it.name.trimStart('/') == path } ?: return null
-                return target.takeIf { copyCapped(zip, it) }
+                val target = File.createTempFile("module-", ".apk", dir)
+                try {
+                    return target.takeIf { copyCapped(zip, it) }
+                } catch (e: Exception) {
+                    target.delete()
+                    throw e
+                }
             }
         }
         return null
     }
 
-    /** true when the apk is signed with exactly the keys this copy of mochy is signed with */
+    /** true when the apk is signed with exactly the keys this copy of mochy is signed with, or with mochy's release key */
     fun signedLikeMochy(context: Context, apk: File): Boolean =
         signedLikeMochy(context, context.packageManager.getPackageArchiveInfo(apk.path, SignatureFlags))
 
-    /** puts a checked apk in place under [key] and starts it; null when its code can't run in this mochy */
-    fun install(context: Context, key: String, apk: File): Loaded? {
-        // each copy gets a folder of its own, since a native library stays open in the class loader that loaded it and one path can't be loaded twice
-        val folder = "${safe(key)}/${System.currentTimeMillis()}"
-        val target = File(root(context), "$folder/$ApkName")
+    /** sha-256 certificate fingerprints of an apk on disk, empty when unsigned or unreadable */
+    fun signerFingerprints(context: Context, apk: File): Set<String> =
+        signers(context.packageManager.getPackageArchiveInfo(apk.path, SignatureFlags))
+
+    /** unpacks matching abi native libraries from a pack apk next to it, marking them read-only */
+    fun unpackNativeLibs(apk: File, dir: File): File? = nativeLibs(apk, dir)
+
+    fun digest(apk: File): String {
+        val sha = MessageDigest.getInstance("SHA-256")
+        apk.inputStream().buffered().use { input ->
+            val buffer = ByteArray(32768)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                sha.update(buffer, 0, count)
+            }
+        }
+        return sha.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun canIsolate(apk: File): Boolean = PackSandbox.isSupported && compatibleDex(apk, Build.VERSION.SDK_INT)
+
+    internal fun compatibleDex(apk: File, sdk: Int): Boolean = runCatching {
+        ZipFile(apk).use { zip ->
+            val entries = zip.entries().asSequence().filterNot { it.isDirectory }.toList()
+            val dexName = Regex("classes[0-9]*[.]dex")
+            val dex = entries.filter { it.name.matches(dexName) }
+            entries.none { it.name.endsWith(".so", true) } && dex.any { it.name == "classes.dex" } &&
+                sdk >= 26 && (sdk >= 27 || dex.size == 1) && dex.size <= 64 && dex.distinctBy { it.name }.size == dex.size &&
+                dex.all { it.size in 1..MaxApkBytes } &&
+                dex.sumOf { it.size } <= MaxApkBytes
+        }
+    }.getOrDefault(false)
+
+    fun install(
+        context: Context,
+        key: String,
+        apk: File,
+        expectedId: String? = null,
+        approvedHash: String? = null,
+        allowId: (String) -> Boolean = { true },
+    ): Loaded? {
+        val stamp = java.util.UUID.randomUUID().toString()
+        val segment = safe(key)
+        val folder = "$segment/$stamp"
+        val dir = ModuleSanitizer.safeChild(root(context), segment, stamp) ?: return null
+        val target = File(dir, ApkName)
         target.parentFile?.mkdirs()
         if (!apk.renameTo(target)) {
             apk.copyTo(target, overwrite = true)
             apk.delete()
         }
-        val loaded = load(context, folder)
-        if (loaded == null) File(root(context), folder).deleteRecursively()
+        val loaded = load(context, folder, approvedHash)
+        if (loaded == null || (expectedId != null && loaded.module.info.id != expectedId) || !allowId(loaded.module.info.id)) {
+            loaded?.module?.close()
+            dir.deleteRecursively()
+            return null
+        }
         return loaded
     }
 
-    /** starts the module in [folder], checking its signature again first since a restored backup can bring any file back; null when it can't run here */
-    fun load(context: Context, folder: String): Loaded? = runCatching {
-        val dir = File(root(context), folder)
+    // community code belongs in an isolated pack, never in this class loader
+    fun load(context: Context, folder: String, approvedHash: String? = null): Loaded? = runCatching {
+        val parts = folder.split('/')
+        if (parts.size != 2) return null
+        val dir = ModuleSanitizer.safeChild(root(context), parts[0], parts[1]) ?: return null
         val apk = File(dir, ApkName)
         if (!apk.isFile) return null
-        // android 14 refuses to load code from a file the app could still write to
         apk.setReadOnly()
-        val info = context.packageManager.getPackageArchiveInfo(apk.path, SignatureFlags or PackageManager.GET_META_DATA)
-        if (!signedLikeMochy(context, info)) {
-            Timber.tag(Tag).w("Skipping the module in $folder: not signed like Mochy")
+        val info = context.packageManager.getPackageArchiveInfo(apk.path, PackageManager.GET_META_DATA)
+        val entry = info?.applicationInfo?.metaData?.getString(ModuleRegistry.EntryMetaKey) ?: return null
+        val verified = signedLikeMochy(context, apk)
+        if (verified && approvedHash != null) return null
+        val bridge = if (verified) {
+            val optimized = File(context.codeCacheDir, "code_modules").apply { mkdirs() }
+            val loader = DexClassLoader(apk.path, optimized.path, nativeLibs(apk, dir)?.path, BridgeOnlyParent(CodeModules::class.java.classLoader!!))
+            loader.loadClass(BridgedModule.ModuleSideClass).getDeclaredConstructor().newInstance() as ModuleBridge
+        } else {
+            if (approvedHash.isNullOrEmpty() || !UnverifiedCode.isAllowed(context) ||
+                digest(apk) != approvedHash || !canIsolate(apk)) return null
+            MochyPackManager.isolatedZip(context, apk, approvedHash)
+        }
+        val opened = try {
+            BridgedModule.open(bridge, entry)
+        } catch (e: Exception) {
+            bridge.close()
+            throw e
+        }
+        if (!ModuleSanitizer.isValidModuleId(opened.info.id)) {
+            opened.close()
             return null
         }
-        val entry = info?.applicationInfo?.metaData?.getString(ModuleRegistry.EntryMetaKey) ?: return null
-        val optimized = File(context.codeCacheDir, "code_modules").apply { mkdirs() }
-        val loader = DexClassLoader(apk.path, optimized.path, nativeLibs(apk, dir)?.path, BridgeOnlyParent(CodeModules::class.java.classLoader!!))
-        val bridge = loader.loadClass(BridgedModule.ModuleSideClass).getDeclaredConstructor().newInstance() as ModuleBridge
-        Loaded(BridgedModule.open(bridge, entry), folder)
+        Loaded(opened, folder, verified)
     }.onFailure { Timber.tag(Tag).w(it, "Couldn't start the module in $folder") }.getOrNull()
 
-    /** deletes every copy but the ones in [keep]: the ones updates replaced and modules that were removed */
+    /** the folder this phone's copy of the module's native libraries sits in, null when it brought none */
+    fun nativeDir(context: Context, folder: String): File? {
+        val parts = folder.split('/')
+        if (parts.size != 2) return null
+        val dir = ModuleSanitizer.safeChild(root(context), parts[0], parts[1]) ?: return null
+        val abis = if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS
+        return abis.map { File(dir, "lib/$it") }.firstOrNull { it.isDirectory }
+    }
+
     fun tidy(context: Context, keep: Set<String>) {
         root(context).listFiles()?.forEach { key ->
             key.listFiles()?.forEach { copy -> if ("${key.name}/${copy.name}" !in keep) copy.deleteRecursively() }
@@ -89,18 +164,20 @@ internal object CodeModules {
         }
     }
 
-    /** takes a removed module's code away; a copy still running keeps what it already opened */
     fun delete(context: Context, folder: String) {
-        File(root(context), folder.substringBefore('/')).deleteRecursively()
+        val key = folder.substringBefore('/')
+        ModuleSanitizer.safeChild(root(context), key)?.deleteRecursively()
     }
 
     private fun root(context: Context) = File(context.filesDir, "code_modules")
 
-    private fun safe(key: String) = key.lowercase().replace(Regex("[^a-z0-9._-]"), "-").ifBlank { "module" }
+    private fun safe(key: String) = ModuleSanitizer.safeSegment(key)
 
     private fun signedLikeMochy(context: Context, theirs: PackageInfo?): Boolean {
         val own = signers(context.packageManager.getPackageInfo(context.packageName, SignatureFlags))
-        return own.isNotEmpty() && own == signers(theirs)
+        val pack = signers(theirs)
+        // official packs are signed with the release key, so a debug build on the mac's own key still runs them as mochy's own
+        return own.isNotEmpty() && (own == pack || pack == setOf(ReleaseCertSha256))
     }
 
     // the certificates it's signed with right now, as fingerprints
@@ -132,8 +209,10 @@ internal object CodeModules {
             mkdirs()
         }
         names.filter { it.startsWith("lib/$abi/") }.forEach { name ->
-            val library = File(staging, name.substringAfterLast('/'))
-            zip.getInputStream(zip.getEntry(name)).use { input -> library.outputStream().use { input.copyTo(it) } }
+            val libName = name.substringAfterLast('/')
+            val library = ModuleSanitizer.safeChild(staging, libName) ?: return@forEach
+            val ok = zip.getInputStream(zip.getEntry(name)).use { input -> copyCapped(input, library) }
+            if (!ok) return null
             library.setReadOnly()
         }
         target.takeIf { staging.renameTo(it) }
@@ -159,6 +238,9 @@ internal object CodeModules {
     private val SignatureFlags = PackageManager.GET_SIGNATURES or (if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else 0)
 
     private const val Tag = "CodeModules"
+
+    // sha-256 of mochy's release certificate, the same pin the release workflow checks the apk against
+    private const val ReleaseCertSha256 = "76660fe9afde54a5850c1ea32753d3d49e9f5667dc7af09feaa1fd823de7da6a"
     private const val ApkName = "module.apk"
     private const val MaxZipEntries = 200
     // a module's code with its native libraries is a few megabytes, far past this is something else

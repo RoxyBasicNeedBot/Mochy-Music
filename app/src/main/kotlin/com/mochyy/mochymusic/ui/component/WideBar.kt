@@ -31,7 +31,6 @@ import androidx.compose.ui.unit.lerp
 import com.mochyy.mochymusic.LocalGlassState
 import com.mochyy.mochymusic.LocalPlayerConnection
 import com.mochyy.mochymusic.R
-import com.mochyy.mochymusic.extensions.toggleRepeatMode
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -40,7 +39,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -50,6 +48,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.media3.common.Player
 import com.mochyy.mochymusic.ui.screens.Screens
+import com.mochyy.mochymusic.ui.theme.CircleShape
 import com.mochyy.mochymusic.ui.utils.stableSystemBars
 
 // where the mini player's pill sits across the screen, and whether the wide bar's one glass already lies under it
@@ -61,6 +60,8 @@ class MiniPillFrame(
     val merged: Boolean,
     // the wide mini player has room for a previous button beside play and next
     val withPrevious: Boolean,
+    // how tall the pill is: the phone's 64dp, or the wide bar's, which shrinks on a short screen
+    val height: Dp = NavBarHeight,
 )
 
 // the phone's mini player: the full width less 24dp each side, in its own glass
@@ -85,6 +86,10 @@ private val WideBarMargin = 24.dp
 // the pill sits this far under the top of the bar's row, as on the phone, and the collapsed player lines up with it
 val WideBarPillGap = 8.dp
 
+// a screen shorter than this on its side gets a smaller bar, down to WideBarMinScale of it, so the pages keep their room
+private val WideBarFullHeightFrom = 480.dp
+private const val WideBarMinScale = 0.85f
+
 // the wide bar: one pill centred along the bottom, the mini player on its left, the tabs, then shuffle and repeat
 @Immutable
 class WideBar(
@@ -96,51 +101,54 @@ class WideBar(
     val screenWidth: Dp,
     // where the tabs sit on their own, centred, while nothing is playing
     val tabsAloneStart: Dp,
-    // where the mini player sits on its own, centred, on a page without tabs
-    val miniAloneStart: Dp,
+    // the pill's height and its gap to the top of the row, both shrunk together on a short screen
+    val height: Dp,
+    val pillGap: Dp,
 ) {
+    // the whole row the bar takes along the bottom: the gap, the pill, and the same gap under it
+    val rowHeight: Dp get() = height + pillGap * 2
+
     val tabsStart: Dp get() = pillStart + miniWidth
     val extrasStart: Dp get() = tabsStart + tabsWidth
     val pillWidth: Dp get() = miniWidth + tabsWidth + extrasWidth
 
     val miniFrame = MiniPillFrame(
-        start = pillStart,
-        end = screenWidth - pillStart - miniWidth,
+        start = pillStart.coerceAtLeast(0.dp),
+        end = (screenWidth - pillStart - miniWidth).coerceAtLeast(0.dp),
         merged = true,
         withPrevious = true,
-    )
-
-    val miniAloneFrame = MiniPillFrame(
-        start = miniAloneStart,
-        end = screenWidth - miniAloneStart - miniWidth,
-        merged = false,
-        withPrevious = true,
+        height = height,
     )
 }
 
 // the wide bar's places for a screen this wide, kept clear of the side bars and the camera cutout
 @Composable
-fun rememberWideBar(screenWidth: Dp, tabCount: Int): WideBar {
+fun rememberWideBar(screenWidth: Dp, screenHeight: Dp, tabCount: Int): WideBar {
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
     val sides = WindowInsets.stableSystemBars.union(WindowInsets.displayCutout)
     val safeStart = with(density) { sides.getLeft(density, direction).toDp() }
     val safeEnd = with(density) { sides.getRight(density, direction).toDp() }
-    return remember(screenWidth, tabCount, safeStart, safeEnd) {
-        val room = screenWidth - safeStart - safeEnd
-        val tabsWidth = WideTabWidth * tabCount + NavRowPadding * 2
-        val extrasWidth = WideExtraWidth * WideExtraCount + NavRowPadding
+    return remember(screenWidth, screenHeight, tabCount, safeStart, safeEnd) {
+        val scale = (screenHeight / WideBarFullHeightFrom).coerceIn(WideBarMinScale, 1f)
+        val room = (screenWidth - safeStart - safeEnd).coerceAtLeast(0.dp)
+        val tabsWidth = WideTabWidth * scale * tabCount + NavRowPadding * 2
+        val extrasWidth = WideExtraWidth * scale * WideExtraCount + NavRowPadding
+        val maxFitMini = (room - tabsWidth - extrasWidth).coerceAtLeast(0.dp)
         val miniWidth = WideMiniWidth
-            .coerceAtMost(room - WideBarMargin * 2 - tabsWidth - extrasWidth)
-            .coerceAtLeast(WideMiniMinWidth)
+            .coerceAtMost((room - WideBarMargin * 2 - tabsWidth - extrasWidth).coerceAtLeast(0.dp))
+            .coerceAtLeast(minOf(WideMiniMinWidth, maxFitMini))
+        val pillStart = (safeStart + (room - miniWidth - tabsWidth - extrasWidth) / 2).coerceAtLeast(0.dp)
+        val tabsAloneStart = (safeStart + (room - tabsWidth) / 2).coerceAtLeast(0.dp)
         WideBar(
-            pillStart = safeStart + (room - miniWidth - tabsWidth - extrasWidth) / 2,
+            pillStart = pillStart,
             miniWidth = miniWidth,
             tabsWidth = tabsWidth,
             extrasWidth = extrasWidth,
             screenWidth = screenWidth,
-            tabsAloneStart = safeStart + (room - tabsWidth) / 2,
-            miniAloneStart = safeStart + (room - miniWidth) / 2,
+            tabsAloneStart = tabsAloneStart,
+            height = NavBarHeight * scale,
+            pillGap = WideBarPillGap * scale,
         )
     }
 }
@@ -152,25 +160,28 @@ fun WideBarBackground(
     withPlayer: () -> Float,
     pureBlack: Boolean,
     modifier: Modifier = Modifier,
+    obscured: () -> Boolean = { false },
 ) {
     val glassState = LocalGlassState.current ?: remember { GlassState() }
     val accentWash = rememberChromeAccentWash()
+    // a look's glass that draws its own edge leaves mochy's hairline and shadow out
+    val moduleGlass = rememberChromeModuleGlass()
     Box(modifier = modifier) {
         Box(
             modifier = Modifier
-                .offset { IntOffset(lerp(bar.tabsAloneStart, bar.pillStart, withPlayer()).roundToPx(), WideBarPillGap.roundToPx()) }
+                .offset { IntOffset(lerp(bar.tabsAloneStart, bar.pillStart, withPlayer()).roundToPx(), bar.pillGap.roundToPx()) }
                 // the width is read while laying out, so the shrink onto the tabs never recomposes the bar
                 .layout { measurable, _ ->
-                    val width = lerp(bar.tabsWidth, bar.pillWidth, withPlayer()).roundToPx()
-                    val height = NavBarHeight.roundToPx()
+                    val width = lerp(bar.tabsWidth, bar.pillWidth, withPlayer()).roundToPx().coerceAtLeast(0)
+                    val height = bar.height.roundToPx().coerceAtLeast(0)
                     val placeable = measurable.measure(Constraints.fixed(width, height))
                     layout(width, height) { placeable.place(0, 0) }
                 }
-                .dropShadow(NavBarShape, ChromeShadow)
+                .then(if (moduleGlass?.shadow == false) Modifier else Modifier.dropShadow(NavBarShape, ChromeShadow))
                 .clip(NavBarShape)
                 .drawWithContent {
                     drawContent()
-                    drawChromeOutline(Offset.Zero, size, cornerRadius = size.height / 2f)
+                    if (moduleGlass?.outline != false) drawChromeOutline(Offset.Zero, size, cornerRadius = size.height / 2f)
                 },
         ) {
             FrostedChromeGlass(
@@ -179,6 +190,7 @@ fun WideBarBackground(
                 accentWash = accentWash,
                 modifier = Modifier.fillMaxSize(),
                 surface = ChromeSurface.WideBar,
+                obscured = obscured,
             )
         }
     }
@@ -198,14 +210,19 @@ fun WideBarTabs(
     onSearchDoubleTap: (() -> Unit)? = null,
 ) {
     val selectedIndex = navigationItems.indexOfFirst { it.route == selectedTabRoute }
+    val pill = rememberNavPill(selectedIndex)
     Box(modifier = modifier) {
         Row(
             modifier = Modifier
-                .offset { IntOffset(lerp(bar.tabsAloneStart, bar.tabsStart, withPlayer()).roundToPx(), WideBarPillGap.roundToPx()) }
+                .offset { IntOffset(lerp(bar.tabsAloneStart, bar.tabsStart, withPlayer()).roundToPx(), bar.pillGap.roundToPx()) }
                 .width(bar.tabsWidth)
-                .height(NavBarHeight)
+                .height(bar.height)
                 .padding(horizontal = NavRowPadding)
-                .navHighlight(selectedIndex, navigationItems.size),
+                // the wide bar's tabs sit apart from its glass, so mochy draws this pill even when the look's glass draws the nav bar's
+                .navHighlight(pill, navigationItems.size)
+                .navPillDrag(pill, navigationItems.size, selectedIndex) { index ->
+                    navigationItems.getOrNull(index)?.let { onItemClick(it, index == selectedIndex) }
+                },
             verticalAlignment = Alignment.CenterVertically,
         ) {
             navigationItems.forEach { screen ->
@@ -237,9 +254,9 @@ fun WideBarExtras(
     Box(modifier = modifier) {
         Row(
             modifier = Modifier
-                .offset { IntOffset(lerp(bar.tabsAloneStart + bar.tabsWidth - bar.extrasWidth, bar.extrasStart, withPlayer()).roundToPx(), WideBarPillGap.roundToPx()) }
+                .offset { IntOffset(lerp(bar.tabsAloneStart + bar.tabsWidth - bar.extrasWidth, bar.extrasStart, withPlayer()).roundToPx(), bar.pillGap.roundToPx()) }
                 .width(bar.extrasWidth)
-                .height(NavBarHeight)
+                .height(bar.height)
                 .padding(end = NavRowPadding)
                 .graphicsLayer { alpha = ((withPlayer() - 0.4f) / 0.6f).coerceIn(0f, 1f) },
             verticalAlignment = Alignment.CenterVertically,
@@ -248,13 +265,13 @@ fun WideBarExtras(
                 icon = R.drawable.shuffle,
                 on = shuffle,
                 label = stringResource(R.string.shuffle),
-                onClick = { connection.player.shuffleModeEnabled = !connection.player.shuffleModeEnabled },
+                onClick = connection::toggleShuffle,
             )
             WideBarToggle(
                 icon = if (repeatMode == Player.REPEAT_MODE_ONE) R.drawable.repeat_one else R.drawable.repeat,
                 on = repeatMode != Player.REPEAT_MODE_OFF,
                 label = stringResource(R.string.repeat),
-                onClick = { connection.player.toggleRepeatMode() },
+                onClick = connection::toggleRepeat,
             )
         }
     }
@@ -263,6 +280,7 @@ fun WideBarExtras(
 // one of the pill's player toggles: bright with a dot under it while on, dim while off
 @Composable
 private fun RowScope.WideBarToggle(icon: Int, on: Boolean, label: String, onClick: () -> Unit) {
+    val haptics = LocalMochyHaptics.current
     val interaction = remember { MutableInteractionSource() }
     val lit by animateFloatAsState(if (on) 1f else 0f, tween(200), label = "wideBarToggle")
     Box(
@@ -270,7 +288,10 @@ private fun RowScope.WideBarToggle(icon: Int, on: Boolean, label: String, onClic
             .weight(1f)
             .fillMaxHeight()
             .pressBounce(interaction, pressedScale = 0.85f)
-            .clickable(interactionSource = interaction, indication = RemoteFocus, onClick = onClick),
+            .clickable(interactionSource = interaction, indication = RemoteFocus) {
+                haptics.play(if (on) HapticCue.TOGGLE_OFF else HapticCue.TOGGLE_ON)
+                onClick()
+            },
         contentAlignment = Alignment.Center,
     ) {
         Icon(

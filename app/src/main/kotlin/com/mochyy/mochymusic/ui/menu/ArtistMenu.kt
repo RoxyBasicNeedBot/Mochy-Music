@@ -2,6 +2,7 @@
 
 package com.mochyy.mochymusic.ui.menu
 
+import androidx.compose.ui.res.pluralStringResource
 import com.mochyy.mochymusic.ui.component.SheetHeaderGap
 import com.mochyy.mochymusic.ui.component.SheetHeaderButton
 import com.mochyy.mochymusic.ui.component.SheetHeader
@@ -60,12 +61,19 @@ fun ArtistMenu(
     val playerConnection = LocalPlayerConnection.current ?: return
     val artistState = remember(database, originalArtist.id) { database.artist(originalArtist.id) }.collectAsState(initial = originalArtist)
     val artist = artistState.value ?: originalArtist
+    // only youtube channels, since that's what opens on someone else's phone
+    val profileShare = com.mochyy.mochymusic.ui.screens.social.rememberProfileShare(
+        kind = "artist",
+        ref = artist.artist.id.takeIf { it.startsWith("UC") },
+        title = artist.artist.name,
+        cover = artist.artist.thumbnailUrl,
+    )
     val isPinned by remember(database, artist.id) { database.speedDialDao.isPinned(artist.id) }.collectAsState(initial = false)
 
     SheetHeader(
         thumbnailUrl = artist.artist.thumbnailUrl,
         title = artist.artist.name,
-        subtitle = if (artist.songCount == 1) "1 song in your library" else "${artist.songCount} songs in your library",
+        subtitle = pluralStringResource(R.plurals.pc_artist_songs_in_library, artist.songCount, artist.songCount),
     )
 
     Spacer(Modifier.height(SheetHeaderGap))
@@ -161,7 +169,7 @@ fun ArtistMenu(
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             },
-                            text = if (isPinned) "Unpin" else "Pin",
+                            text = stringResource(if (isPinned) R.string.pc_unpin else R.string.pc_pin),
                             onClick = {
                                 coroutineScope.launch(Dispatchers.IO) {
                                     if (isPinned) {
@@ -216,6 +224,9 @@ fun ArtistMenu(
             )
         }
 
+        profileShare?.let { share ->
+            item { Material3MenuGroup(items = listOf(com.mochyy.mochymusic.ui.screens.social.profileShareItem(share, onDismiss))) }
+        }
         item {
             Material3MenuGroup(
                 items = listOf(

@@ -13,15 +13,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,12 +43,15 @@ import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.playback.ExportChoice
 import com.mochyy.mochymusic.playback.ExportLayout
 import com.mochyy.mochymusic.playback.ExportStep
+import com.mochyy.mochymusic.playback.StoragePlace
 import com.mochyy.mochymusic.ui.component.AppSwitch
 import com.mochyy.mochymusic.ui.component.PopupSheetState
 import com.mochyy.mochymusic.ui.component.RemoteFocus
 import com.mochyy.mochymusic.ui.component.SheetLabel
 import com.mochyy.mochymusic.ui.component.SheetPillButton
 import com.mochyy.mochymusic.ui.player.menu.MenuRowSurface
+import com.mochyy.mochymusic.ui.theme.CircleShape
+import com.mochyy.mochymusic.ui.theme.RoundedCornerShape
 import com.mochyy.mochymusic.viewmodels.StorageViewModel
 
 // what the export will do, shared by the options and the button under them
@@ -55,11 +60,15 @@ private class ExportOptions {
     var layout by mutableStateOf(ExportLayout.Playlists)
     var covers by mutableStateOf(true)
     var lyrics by mutableStateOf(true)
+    var sdCards by mutableStateOf<List<StoragePlace>>(emptyList())
+    // non-null when exporting directly to a detected SD card; null opens the folder picker
+    var targetCard by mutableStateOf<StoragePlace?>(null)
 
     fun choice() = ExportChoice(layout, covers, lyrics)
 }
 
-fun PopupSheetState.showExportDownloadsSheet(viewModel: StorageViewModel) {
+// move turns it into move to local: the songs go out into a picked folder and then play from there, so the shortcut straight to a memory card is left out
+fun PopupSheetState.showExportDownloadsSheet(viewModel: StorageViewModel, move: Boolean = false) {
     val options = ExportOptions()
     // a finished or failed export from before shouldn't greet the next one
     viewModel.clearExport()
@@ -67,35 +76,49 @@ fun PopupSheetState.showExportDownloadsSheet(viewModel: StorageViewModel) {
         buttonBar = {
             val step by viewModel.exportStep.collectAsState()
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
-                if (tree != null) viewModel.export(tree, options.choice())
+                if (tree == null) return@rememberLauncherForActivityResult
+                if (move) viewModel.moveToLocal(tree, options.choice()) else viewModel.export(tree, options.choice())
             }
             val working = step as? ExportStep.Working
+            val card = options.targetCard.takeIf { !move }
             SheetPillButton(
                 text = when {
+                    working == null && card != null -> stringResource(R.string.storage_export_to_card, card.label)
                     working == null -> stringResource(R.string.storage_export_pick)
                     working.total == 0 -> stringResource(R.string.storage_export_starting)
                     else -> stringResource(R.string.storage_export_progress, working.done + 1, working.total)
                 },
                 enabled = working == null,
-                onClick = { picker.launch(null) },
+                onClick = {
+                    if (card != null) {
+                        viewModel.exportToFolder(card.root, options.choice())
+                    } else {
+                        picker.launch(null)
+                    }
+                },
             )
         },
     ) {
-        ExportSheetContent(viewModel, options)
+        ExportSheetContent(viewModel, options, move)
     }
 }
 
 @Composable
-private fun ExportSheetContent(viewModel: StorageViewModel, options: ExportOptions) {
+private fun ExportSheetContent(viewModel: StorageViewModel, options: ExportOptions, move: Boolean) {
+    LaunchedEffect(Unit) { if (!move) options.sdCards = viewModel.sdCards() }
     val step by viewModel.exportStep.collectAsState()
     val locked = step is ExportStep.Working
-    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-        SheetLabel(stringResource(R.string.storage_export_sheet_title))
-        Text(
-            stringResource(R.string.storage_export_note),
-            style = storageText(13f, FontWeight.Medium, StorageMuted, -0.1f),
-            modifier = Modifier.padding(top = 4.dp, bottom = 16.dp),
-        )
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 8.dp)) {
+        SheetLabel(stringResource(if (move) R.string.lib_move_to_local else R.string.storage_export_sheet_title))
+        if (move) {
+            Spacer(Modifier.height(16.dp))
+        } else {
+            Text(
+                stringResource(R.string.storage_export_note),
+                style = storageText(13f, FontWeight.Medium, StorageMuted, -0.1f),
+                modifier = Modifier.padding(top = 4.dp, bottom = 16.dp),
+            )
+        }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             LayoutCard(
                 icon = R.drawable.queue_music,
@@ -125,6 +148,33 @@ private fun ExportSheetContent(viewModel: StorageViewModel, options: ExportOptio
             SwitchRow(R.drawable.image, stringResource(R.string.storage_export_covers), options.covers, !locked) { options.covers = it }
             SwitchRow(R.drawable.lyrics, stringResource(R.string.storage_export_lyrics), options.lyrics, !locked) { options.lyrics = it }
         }
+        if (options.sdCards.isNotEmpty()) {
+            Text(
+                stringResource(R.string.storage_export_destination),
+                style = storageText(13f, FontWeight.SemiBold, StorageMuted, -0.1f),
+                modifier = Modifier.padding(top = 16.dp, bottom = 8.dp, start = 4.dp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                options.sdCards.forEach { card ->
+                    LayoutCard(
+                        icon = R.drawable.sd_card,
+                        title = card.label,
+                        detail = stringResource(R.string.storage_export_card_detail),
+                        selected = options.targetCard?.root == card.root,
+                        enabled = !locked,
+                        onClick = { options.targetCard = card },
+                    )
+                }
+                LayoutCard(
+                    icon = R.drawable.storage,
+                    title = stringResource(R.string.storage_export_pick_folder),
+                    detail = stringResource(R.string.storage_export_pick_folder_detail),
+                    selected = options.targetCard == null,
+                    enabled = !locked,
+                    onClick = { options.targetCard = null },
+                )
+            }
+        }
         ExportStatus(step)
     }
 }
@@ -133,7 +183,8 @@ private fun ExportSheetContent(viewModel: StorageViewModel, options: ExportOptio
 private fun ExportStatus(step: ExportStep) {
     val (text, color) = when (step) {
         is ExportStep.Done -> buildString {
-            append(pluralStringResource(R.plurals.storage_export_done, step.songs, step.songs))
+            val done = if (step.moved) R.plurals.lib_moved_to_local else R.plurals.storage_export_done
+            append(pluralStringResource(done, step.songs, step.songs))
             if (step.skipped > 0) append(". ").append(pluralStringResource(R.plurals.storage_export_skipped, step.skipped, step.skipped))
         } to Color.White
         is ExportStep.Failed -> step.message to StorageDanger

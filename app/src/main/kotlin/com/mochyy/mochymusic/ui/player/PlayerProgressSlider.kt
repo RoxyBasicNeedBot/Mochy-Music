@@ -21,6 +21,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -59,12 +60,14 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import com.mochyy.mochymusic.LocalPlayerConnection
+import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.constants.PlayerHorizontalPadding
 import com.mochyy.mochymusic.ui.component.SeekBarExpandSpring
 import com.mochyy.mochymusic.utils.makeTimeString
@@ -80,12 +83,7 @@ import kotlin.math.exp
 @Composable
 fun PlayerProgressSlider(
     modifier: Modifier = Modifier,
-    /**
-     * Whether the bar is on screen. The player stays composed while it's collapsed, and this used
-     * to follow the playback position (15 times a second) all the same - recomposing the slider
-     * and asking for a new frame each time, behind whatever screen was open. While inactive it
-     * holds the last position and does nothing.
-     */
+    // whether the bar is on screen, the player stays composed while collapsed and this used to follow the playback position 15 times a second all the same, recomposing the slider and asking for a new frame behind whatever screen was open, while inactive it holds the last position and does nothing
     active: Boolean = true,
     /** Where the bar and the right-hand time sit, for the editor's copies of them. */
     onSeekBarPlaced: ((androidx.compose.ui.layout.LayoutCoordinates) -> Unit)? = null,
@@ -93,8 +91,12 @@ fun PlayerProgressSlider(
     /** On the bar and the end time themselves: the editor lifts them off to edit them. */
     seekBarModifier: Modifier = Modifier,
     endTimeModifier: Modifier = Modifier,
+    /** Horizontal inset for the track and timestamps; defaults to portrait's [PlayerHorizontalPadding]. */
+    horizontalPadding: androidx.compose.ui.unit.Dp = PlayerHorizontalPadding,
 ) {
     val playerConnection = LocalPlayerConnection.current ?: return
+    val haptics = com.mochyy.mochymusic.ui.component.LocalMochyHaptics.current
+    val lastScrubBucket = remember { intArrayOf(Int.MIN_VALUE) }
     val endTimestamp by com.mochyy.mochymusic.utils.rememberEnumPreference(
         com.mochyy.mochymusic.constants.PlayerEndTimestampKey,
         com.mochyy.mochymusic.constants.PlayerEndTimestamp.END_TIME,
@@ -113,12 +115,19 @@ fun PlayerProgressSlider(
         val start = Snapshot.withoutReadObservation { sliderPosition ?: pendingSeek ?: progress.value.position }
         SliderState(valueRange = 0f..rangeEnd).also { it.value = start.toFloat() }
     }
-    LaunchedEffect(active, sliderState) {
+    // keyed on the flow too: coming back from a locked screen binds a new connection, and the old one's flow stops, freezing the time until the player was reopened
+    LaunchedEffect(active, sliderState, progressFlow) {
         if (!active) return@LaunchedEffect
         progressFlow.collect { latest ->
             progress.value = latest
             pendingSeek?.let { if (abs(latest.position - it) < SeekLandedMs) pendingSeek = null }
-            if (sliderPosition == null) sliderState.value = (pendingSeek ?: latest.position).toFloat()
+            if (sliderPosition == null) {
+                // the custom track draws from PlaybackClock, so sliderState only needs 1 hz sync for accessibility and drag starts
+                val target = (pendingSeek ?: latest.position).toFloat()
+                if (target == 0f || abs(target - sliderState.value) >= 1000f) {
+                    sliderState.value = target
+                }
+            }
         }
     }
     // a seek the player never confirms (a failed stream, a song change) stops holding the bar after a moment
@@ -129,12 +138,26 @@ fun PlayerProgressSlider(
     }
     sliderState.onValueChange = { raw ->
         val position = raw.toLong()
+        if (sliderPosition == null) {
+            haptics.play(com.mochyy.mochymusic.ui.component.HapticCue.TICK)
+        }
+        val span = rangeEnd
+        if (span > 0f) {
+            val bucket = ((raw / span).coerceIn(0f, 1f) * 20f).toInt()
+            if (lastScrubBucket[0] != Int.MIN_VALUE && bucket != lastScrubBucket[0]) {
+                haptics.play(com.mochyy.mochymusic.ui.component.HapticCue.TICK)
+            }
+            lastScrubBucket[0] = bucket
+        }
         sliderPosition = position
         sliderState.value = position.toFloat()
     }
     sliderState.onValueChangeFinished = {
+        lastScrubBucket[0] = Int.MIN_VALUE
         sliderPosition?.let { target ->
-            playerConnection.player.seekTo(target)
+            haptics.play(com.mochyy.mochymusic.ui.component.HapticCue.TAP)
+            // through the connection, so a fade still holding the volume down lets go, like a seek from the lock screen or the car
+            playerConnection.seekTo(target)
             pendingSeek = target
         }
         sliderPosition = null
@@ -147,13 +170,12 @@ fun PlayerProgressSlider(
         com.mochyy.mochymusic.ui.component.SeekBarStyle.DEFAULT,
     )
 
-    // The Material 3 bars follow the artwork palette; the plain and default bars stay white so
-    // they keep working over any cover.
-    val artworkColor = com.mochyy.mochymusic.LocalArtworkColor.current
+    // only subscribe to artwork color when using a material 3 seek bar style
     val isM3Bar = seekBarStyle == com.mochyy.mochymusic.ui.component.SeekBarStyle.M3_EXPRESSIVE ||
         seekBarStyle == com.mochyy.mochymusic.ui.component.SeekBarStyle.M3_EXPRESSIVE_LINE
     val barActiveColor = if (isM3Bar) {
-        com.mochyy.mochymusic.ui.theme.ArtworkPalette.from(artworkColor).accent
+        val artworkColor = com.mochyy.mochymusic.LocalArtworkColor.current
+        remember(artworkColor) { com.mochyy.mochymusic.ui.theme.ArtworkPalette.from(artworkColor).accent }
     } else {
         Color.White
     }
@@ -162,31 +184,43 @@ fun PlayerProgressSlider(
     val failureLabel by rememberStreamFailureLabel(failureProgress)
 
     val buffering = transportState.playbackState == Player.STATE_BUFFERING
-    // Loading the track itself (not a rebuffer mid-song): no length yet, or still at the start.
-    // That's when the time read a meaningless 00:00 with nothing on the right.
+    // loading the track itself and not a rebuffer mid song, no length yet or still at the start, that's when the time read a meaningless zero time with nothing on the right
     val loadingTrack by remember(buffering) {
         derivedStateOf { buffering && (!durationKnown || progress.value.position < LoadingStartWindowMs) }
     }
     // Held back a moment, so a short rebuffer after a seek doesn't flash the bar.
     val showBuffering by rememberSettled(buffering)
     val showLoading by rememberSettled(loadingTrack)
-    // the time strings change once a second, so only their texts recompose on a tick
-    val elapsedText = remember {
-        derivedStateOf { makeTimeString(sliderPosition ?: pendingSeek ?: progress.value.position) }
+    // quantize progress to whole seconds so timestamps format once a second instead of every poll tick
+    val elapsedSeconds = remember {
+        derivedStateOf { (sliderPosition ?: pendingSeek ?: progress.value.position).coerceAtLeast(0L) / 1000L }
     }
-    val endText = remember(showLoading, endTimestamp) {
+    val elapsedText = remember {
+        derivedStateOf { makeTimeString(elapsedSeconds.value * 1000L) }
+    }
+    val endSeconds = remember(showLoading, endTimestamp) {
         derivedStateOf {
             when {
-                !durationKnown || showLoading -> ""
+                !durationKnown || showLoading -> -1L
                 endTimestamp == com.mochyy.mochymusic.constants.PlayerEndTimestamp.TIME_LEFT ->
-                    "-" + makeTimeString((progress.value.duration - (sliderPosition ?: pendingSeek ?: progress.value.position)).coerceAtLeast(0L))
-                else -> makeTimeString(progress.value.duration)
+                    (progress.value.duration - (sliderPosition ?: pendingSeek ?: progress.value.position)).coerceAtLeast(0L) / 1000L
+                else -> progress.value.duration.coerceAtLeast(0L) / 1000L
+            }
+        }
+    }
+    val endText = remember(endTimestamp, endSeconds) {
+        derivedStateOf {
+            val sec = endSeconds.value
+            when {
+                sec < 0L -> ""
+                endTimestamp == com.mochyy.mochymusic.constants.PlayerEndTimestamp.TIME_LEFT -> "-" + makeTimeString(sec * 1000L)
+                else -> makeTimeString(sec * 1000L)
             }
         }
     }
 
     // the fill glides to wherever it's sent (a tap, a seek, a new song) and moves with the music every frame
-    val clock = remember(playerConnection) { PlaybackClock({ playerConnection.player }) }
+    val clock = remember(playerConnection) { PlaybackClock(playerConnection) }
     val fill = remember { SeekFill() }
     LaunchedEffect(active, fill, clock) {
         if (!active) return@LaunchedEffect
@@ -241,11 +275,11 @@ fun PlayerProgressSlider(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(28.dp)
-                .padding(horizontal = PlayerHorizontalPadding)
+                .padding(horizontal = horizontalPadding)
                 .onSizeChanged { fill.widthPx = it.width.toFloat() }
                 .then(onSeekBarPlaced?.let { Modifier.onGloballyPositioned(it) } ?: Modifier)
                 // outside the failure overlay's offscreen layer, which cut the stretched ends off at the bar's own edges
-                .seekStretch(stretch, draggedState, stretchSettle, stretchScope)
+                .seekStretch(stretch, draggedState, stretchSettle, stretchScope, haptics)
                 .then(seekBarModifier)
                 .streamFailureOverlay(failureProgress)
         )
@@ -256,7 +290,7 @@ fun PlayerProgressSlider(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = PlayerHorizontalPadding + 4.dp)
+            .padding(horizontal = horizontalPadding + 4.dp)
     ) {
         val timeStyle = MaterialTheme.typography.labelMedium
         val restColor = Color.White.copy(alpha = TimeRestAlpha)
@@ -270,7 +304,7 @@ fun PlayerProgressSlider(
                 LoadingLabel(style = timeStyle, color = restColor)
             } else if (state == FailureKey) {
                 Text(
-                    text = failureLabel ?: "Error",
+                    text = failureLabel ?: stringResource(R.string.error_title),
                     style = timeStyle,
                     color = StreamFailureRed,
                     maxLines = 1,
@@ -288,6 +322,38 @@ fun PlayerProgressSlider(
                 .then(endTimeModifier)
                 .timeLift(expand, pivotX = 1f) { maxOf(stretch.floatValue, 0f) },
         )
+    }
+}
+
+// the bar at rest with the user's own bar style, for setup's tutorial, where nothing is playing to read a position from
+@Composable
+internal fun SeekBarStill(fraction: Float, elapsed: String, remaining: String, modifier: Modifier = Modifier) {
+    val seekBarStyle by com.mochyy.mochymusic.utils.rememberEnumPreference(
+        com.mochyy.mochymusic.constants.SeekBarStyleKey,
+        com.mochyy.mochymusic.ui.component.SeekBarStyle.DEFAULT,
+    )
+    Column(modifier = modifier.fillMaxWidth()) {
+        com.mochyy.mochymusic.ui.component.SeekBarTrack(
+            style = seekBarStyle,
+            fraction = fraction,
+            activeColor = Color.White,
+            inactiveColor = Color.White.copy(alpha = 0.24f),
+            animateWave = false,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp)
+                .padding(horizontal = PlayerHorizontalPadding),
+        )
+        Row(
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = PlayerHorizontalPadding + 4.dp),
+        ) {
+            val timeColor = Color.White.copy(alpha = TimeRestAlpha)
+            Text(elapsed, style = MaterialTheme.typography.labelMedium, color = timeColor)
+            Text(remaining, style = MaterialTheme.typography.labelMedium, color = timeColor)
+        }
     }
 }
 
@@ -325,12 +391,14 @@ private fun Modifier.seekStretch(
     dragged: State<Boolean>,
     settle: Array<Job?>,
     scope: CoroutineScope,
+    haptics: com.mochyy.mochymusic.ui.component.MochyHaptics,
 ): Modifier = this
-    .pointerInput(Unit) {
+    .pointerInput(haptics) {
         val reach = SeekStretchMax.toPx()
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false)
             settle[0]?.cancel()
+            var atEdge = false
             // only watching: the slider still takes the drag, this just sees where the finger has gone
             while (true) {
                 val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull() ?: break
@@ -342,6 +410,9 @@ private fun Modifier.seekStretch(
                     x < 0f -> x
                     else -> 0f
                 }
+                val hitEdge = over != 0f
+                if (hitEdge && !atEdge) haptics.play(com.mochyy.mochymusic.ui.component.HapticCue.EDGE_BUMP)
+                atEdge = hitEdge
                 stretch.floatValue = rubberBand(over, reach)
             }
             val from = stretch.floatValue
@@ -453,7 +524,7 @@ private fun rememberSettled(value: Boolean): State<Boolean> = produceState(initi
 private fun LoadingLabel(style: TextStyle, color: Color) {
     val transition = rememberInfiniteTransition(label = "loadingLabel")
     Row(verticalAlignment = Alignment.Bottom) {
-        Text(text = "Loading", style = style, color = color, maxLines = 1)
+        Text(text = stringResource(R.string.pc_loading), style = style, color = color, maxLines = 1)
         repeat(3) { index ->
             val lit by transition.animateFloat(
                 initialValue = 0.15f,

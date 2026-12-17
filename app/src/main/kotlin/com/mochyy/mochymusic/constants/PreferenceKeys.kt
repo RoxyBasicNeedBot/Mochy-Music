@@ -12,10 +12,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 
-import com.music.innertube.models.IpVersion
+import com.mochyy.mochymusic.module.catalog.IpVersion
 
 val IsFirstRunKey = booleanPreferencesKey("isFirstRun")
 val EnableHighRefreshRateKey = booleanPreferencesKey("enableHighRefreshRate")
+val PreloadAnimationsKey = booleanPreferencesKey("preloadAnimations")
 val DynamicThemeKey = booleanPreferencesKey("dynamicTheme")
 val SelectedThemeColorKey = intPreferencesKey("selectedThemeColor")
 val DarkModeKey = stringPreferencesKey("darkMode")
@@ -24,6 +25,8 @@ val PureBlackMiniPlayerKey = booleanPreferencesKey("pureBlackMiniPlayer")
 val Enable26RecapKey = booleanPreferencesKey("enable26Recap")
 /** Opens the monthly recap even before the 3rd or with fewer than 10 songs played (Experimental). */
 val ForceMonthlyRecapKey = booleanPreferencesKey("forceMonthlyRecap")
+/** set once the recap's gesture guide has been closed, so it only shows the first time */
+val RecapHintSeenKey = booleanPreferencesKey("newRecapHintSeen")
 /** Shows Crossmix's live status and a "Test on this song" button (Experimental). */
 val CrossmixTestToolsKey = booleanPreferencesKey("crossmixTestTools")
 val MiniPlayerOutlineKey = booleanPreferencesKey("miniPlayerOutline")
@@ -61,6 +64,8 @@ enum class HomeStyle(val displayName: String) {
 }
 
 val HomeStyleKey = stringPreferencesKey("homeStyle")
+val HomeSectionOrderKey = stringPreferencesKey("homeSectionOrder")
+val HomeHiddenSectionsKey = stringPreferencesKey("homeHiddenSections")
 
 // how playlist and album headers are laid out at the top of the page
 enum class PlaylistStyle(val displayName: String) {
@@ -109,11 +114,11 @@ val EnableLrcLibKey = booleanPreferencesKey("enableLrclib")
 val EnableBetterLyricsKey = booleanPreferencesKey("enableBetterLyrics")
 val EnableSimpMusicKey = booleanPreferencesKey("enableSimpMusic")
 val EnableYouLyPlusKey = booleanPreferencesKey("enableYouLyPlus")
-val EnablePaxsenixKey = booleanPreferencesKey("enablePaxsenix")
 val EnableNetEaseKey = booleanPreferencesKey("enableNetEase")
 val EnableQQMusicKey = booleanPreferencesKey("enableQQMusic")
 val EnableDeezerKey = booleanPreferencesKey("enableDeezer")
 val EnableLrcRedKey = booleanPreferencesKey("enableLrcRed")
+val EnableUnisonKey = booleanPreferencesKey("enableUnison")
 val HideExplicitKey = booleanPreferencesKey("hideExplicit")
 val HideVideoSongsKey = booleanPreferencesKey("hideVideoSongs")
 // no switch for it in settings, so every reader defaults it to on and shorts stay out
@@ -142,15 +147,46 @@ val YtPullHistoryKey = booleanPreferencesKey("ytPullHistory")
 val YtHistoryLastSeenKey = stringPreferencesKey("ytHistoryLastSeen")
 /** Whether YouTube sync keeps Liked music in step (onboarding's "What to sync" can leave it out). */
 val YtSyncLikedSongsKey = booleanPreferencesKey("ytSyncLikedSongs")
-/**
- * Set after the first full sync that marked what YouTube brought in. Syncs before that never
- * marked anything, so that one sync marks everything YouTube has, not just what is new.
- */
+/** Whether YouTube sync keeps Library songs & uploads in step. */
+val YtSyncLibraryKey = booleanPreferencesKey("ytSyncLibrary")
+/** Whether YouTube sync keeps saved/created playlists in step. */
+val YtSyncPlaylistsKey = booleanPreferencesKey("ytSyncPlaylists")
+/** Whether YouTube sync keeps saved/uploaded albums in step. */
+val YtSyncAlbumsKey = booleanPreferencesKey("ytSyncAlbums")
+/** Whether YouTube sync keeps subscribed artists in step. */
+val YtSyncArtistsKey = booleanPreferencesKey("ytSyncArtists")
+// set after the first full sync that marked what youtube brought in, earlier syncs never marked anything so that one marks everything youtube has and not just what's new
 val YtSyncSourcesTaggedKey = booleanPreferencesKey("ytSyncSourcesTagged")
 /** Songs and playlists that came from other services stay on this phone, nothing goes up to YouTube for them. */
 val YtExcludeImportsKey = booleanPreferencesKey("ytExcludeImports")
 /** Set by an undo: YouTube pulls wait until the user runs Sync now, so the undo isn't written back. */
 val YtSyncHoldKey = booleanPreferencesKey("ytSyncHold")
+/** Whether the signed-in YouTube account has YouTube Music Premium (unlocks 256 kbps AAC/Opus streams). */
+val YtAccountIsPremiumKey = booleanPreferencesKey("ytAccountIsPremium")
+
+// External service integrations (module-based: Spotify, Apple Music, or any installed ServiceIntegrationModule)
+/** Active module id replacing Mochy's Home feed, algorithm & Search ("" = default catalog, e.g. "spotify", "applemusic"). */
+val HomeSearchProviderKey = stringPreferencesKey("homeSearchProvider")
+/** Legacy toggle kept synced with HomeSearchProviderKey == "spotify". */
+val SpotifyClientModeKey = booleanPreferencesKey("spotifyClientMode")
+/** Preferred link format when copying a song link: "auto", "youtube", "spotify", or "applemusic". */
+val PreferredShareLinkSourceKey = stringPreferencesKey("preferredShareLinkSource")
+// the "Share to streaming apps" tile, off by default since it sends the track link to a resolver
+val ShareToStreamingAppsKey = booleanPreferencesKey("shareToStreamingApps")
+// the link resolvers as ordered JSON, blank means the defaults
+val LinkResolversKey = stringPreferencesKey("linkResolvers")
+val AppleMusicAutoSyncKey = booleanPreferencesKey("appleMusicAutoSync")
+val AppleMusicSyncHistoryKey = booleanPreferencesKey("appleMusicSyncHistory")
+val AppleMusicSyncLikesKey = booleanPreferencesKey("appleMusicSyncLikes")
+val AppleMusicSyncPlaylistsKey = booleanPreferencesKey("appleMusicSyncPlaylists")
+val LastAppleMusicSyncKey = longPreferencesKey("lastAppleMusicSync")
+val NavidromeAutoSyncKey = booleanPreferencesKey("navidromeAutoSync")
+val NavidromeSyncHistoryKey = booleanPreferencesKey("navidromeSyncHistory")
+val NavidromeSyncLikesKey = booleanPreferencesKey("navidromeSyncLikes")
+val NavidromeSyncPlaylistsKey = booleanPreferencesKey("navidromeSyncPlaylists")
+val LastNavidromeSyncKey = longPreferencesKey("lastNavidromeSync")
+// asked once, at the first sign in to a service that syncs the library: true keeps songs other platforms brought in from going to it, missing means it hasn't asked yet
+fun keepOtherImportsOutKey(serviceId: String) = booleanPreferencesKey("keepOtherImportsOut_$serviceId")
 
 /** The profile ID card's "USR#" number and join date (epoch day), fixed when onboarding finishes. */
 val ProfileCardNumberKey = stringPreferencesKey("profileCardNumber")
@@ -209,11 +245,19 @@ val HiFiResamplerKey = booleanPreferencesKey("hiFiResampler")
 val AudioPassModeKey = stringPreferencesKey("audioPassMode")
 // lets the direct usb driver play a dac that has no volume of its own, at full scale
 val AudioPassFixedVolumeKey = booleanPreferencesKey("audioPassFixedVolume")
+// the direct usb driver's way to the dac: MOCHY (its own usbdevfs calls) or LIBUSB
+val UsbDriverKey = stringPreferencesKey("usbDriver")
+// sends the song's rate even to a clock that doesn't advertise it, for dacs that play it anyway
+val AudioPassEveryRateKey = booleanPreferencesKey("audioPassEveryRate")
 // what "turn these off" on dac's stuff switched off, as json, until "turn these back on" puts it back
 val AudioPassRestoreKey = stringPreferencesKey("audioPassRestore")
+// stream info shows a usb dac song's road as a chain with a bit-perfect check, instead of the plain stats cards
+val SignalPathKey = booleanPreferencesKey("signalPath")
 
 /** how the passthrough switch reaches the dac; minSdk is the android each one needs */
 enum class AudioPassMode(val minSdk: Int) {
+    // mochy's own chain: libflac decodes, the dac takes the song at its own rate the best way the phone has, mochy's filter only when it can't
+    NATIVE(24),
     SONG_RATE(34),
     BIT_PERFECT(34),
     DIRECT_USB(24),
@@ -249,6 +293,12 @@ val DisableLoadMoreWhenRepeatAllKey = booleanPreferencesKey("disableLoadMoreWhen
 val InfiniteQueueKey = booleanPreferencesKey("infiniteQueue")
 
 val SetupCompletedKey = booleanPreferencesKey("setupCompleted")
+/** the terms of use version agreed to on the first page after the welcome */
+val AppTermsAcceptedKey = intPreferencesKey("appTermsAccepted")
+/** the essential pack picked while setting up (a pack id, or a module id from a plain zip); it rides along in backups so a restore knows it has one */
+val EssentialPackKey = stringPreferencesKey("essentialPack")
+/** true once the user has seen the essential modulepack prompt (either in onboarding or after updating from pre-byos) */
+val ModulePackPromptedKey = booleanPreferencesKey("modulePackPrompted")
 val UsernameKey = stringPreferencesKey("username")
 val ProfilePicUriKey = stringPreferencesKey("profilePicUri")
 val AutoDownloadOnLikeKey = booleanPreferencesKey("autoDownloadOnLike")
@@ -259,7 +309,6 @@ val StreamFailureTimeoutKey = intPreferencesKey("streamFailureTimeout")
 val AutoSkipNextOnErrorKey = booleanPreferencesKey("autoSkipNextOnError")
 val StopMusicOnTaskClearKey = booleanPreferencesKey("stopMusicOnTaskClear")
 val ShufflePlaylistFirstKey = booleanPreferencesKey("shufflePlaylistFirst")
-val PreventDuplicateTracksInQueueKey = booleanPreferencesKey("preventDuplicateTracksInQueue")
 val CrossfadeEnabledKey = booleanPreferencesKey("crossfadeEnabled")
 val CrossfadeDurationKey = floatPreferencesKey("crossfadeDuration")
 val CrossfadeGaplessKey = booleanPreferencesKey("crossfadeGapless")
@@ -324,6 +373,13 @@ const val SkipBlendAheadMax = 4
 
 // a music video plays its song's studio upload when there is one, without the video's skits and sound effects
 val StudioForVideosKey = booleanPreferencesKey("studioForVideos")
+// fast start: youtube starts a song at once while a lossless provider ahead of it is asked, then the lossless copy fades in
+val FastStartUpgradeKey = booleanPreferencesKey("fastStartUpgrade")
+// how long a provider gets to answer and a lossless copy to load before mochy moves on, in seconds
+val ProviderWaitKey = intPreferencesKey("providerWaitSeconds")
+const val ProviderWaitDefaultSeconds = 15
+const val ProviderWaitMinSeconds = 5
+const val ProviderWaitMaxSeconds = 60
 
 const val TransportFadeDefaultSeconds = 2f
 const val TransportFadeMinSeconds = 0.5f
@@ -346,9 +402,12 @@ val MaxSongCacheSizeKey = intPreferencesKey("maxSongCacheSize")
 val PauseListenHistoryKey = booleanPreferencesKey("pauseListenHistory")
 val PauseSearchHistoryKey = booleanPreferencesKey("pauseSearchHistory")
 val DisableScreenshotKey = booleanPreferencesKey("disableScreenshot")
+// security & privacy: other apps can't record what mochy plays, and modules may use plain http or local network / tailscale; off by default
+val BlockAudioCaptureKey = booleanPreferencesKey("blockAudioCapture")
+val AllowHttpKey = booleanPreferencesKey("allowHttp")
+val AllowLocalNetworkKey = booleanPreferencesKey("allowLocalNetwork")
 
-// Discord: signed in on Discord's own page in the browser (OAuth), so Mochy only ever holds a
-// token Discord gave it for this, never the account's password or login token
+// discord is signed in on its own page in the browser so mochy only ever holds a token discord gave it for this, never the password or login token
 val DiscordAccessTokenKey = stringPreferencesKey("discordAccessToken")
 val DiscordRefreshTokenKey = stringPreferencesKey("discordRefreshToken")
 val DiscordTokenExpiresAtKey = longPreferencesKey("discordTokenExpiresAt")
@@ -390,6 +449,10 @@ val LibreFmSessionKey = stringPreferencesKey("librefmSession")
 val LibreFmUsernameKey = stringPreferencesKey("librefmUsername")
 val EnableLibreFmScrobblingKey = booleanPreferencesKey("librefmScrobblingEnable")
 
+val ListenBrainzTokenKey = stringPreferencesKey("listenbrainzToken")
+val ListenBrainzUsernameKey = stringPreferencesKey("listenbrainzUsername")
+val EnableListenBrainzScrobblingKey = booleanPreferencesKey("listenbrainzScrobblingEnable")
+
 /** Now Playing and loves go to every signed-in scrobbling service, not only Last.fm. */
 val LastFMUseNowPlaying = booleanPreferencesKey("lastfmUseNowPlaying")
 val LastFMUseSendLikes = booleanPreferencesKey("lastfmUseSendLikes")
@@ -397,6 +460,11 @@ val LastFMUseSendLikes = booleanPreferencesKey("lastfmUseSendLikes")
 val ScrobbleDelayPercentKey = floatPreferencesKey("scrobbleDelayPercent")
 val ScrobbleMinSongDurationKey = intPreferencesKey("scrobbleMinSongDuration")
 val ScrobbleDelaySecondsKey = intPreferencesKey("scrobbleDelaySeconds")
+
+// cloud backup: only the schedule lives here, the account itself sits in no_backup so it never travels in a zip
+val CloudBackupAutoKey = booleanPreferencesKey("cloudBackupAuto")
+val CloudBackupEveryMinutesKey = intPreferencesKey("cloudBackupEveryMinutes")
+val CloudBackupKeepKey = intPreferencesKey("cloudBackupKeep")
 
 val ChipSortTypeKey = stringPreferencesKey("chipSortType")
 val SongSortTypeKey = stringPreferencesKey("songSortType")
@@ -433,7 +501,7 @@ val LastArtistSyncKey = longPreferencesKey("last_artist_sync")
 val LastPlaylistSyncKey = longPreferencesKey("last_playlist_sync")
 val LastFullSyncKey = longPreferencesKey("last_full_sync")
 
-const val SYNC_COOLDOWN = 30 * 60L
+const val SYNC_COOLDOWN = 5 * 60L
 
 val ArtistViewTypeKey = stringPreferencesKey("artistViewType")
 val AlbumViewTypeKey = stringPreferencesKey("albumViewType")
@@ -443,6 +511,8 @@ val PlaylistEditLockKey = booleanPreferencesKey("playlistEditLock")
 val QuickPicksKey = stringPreferencesKey("discover")
 val PreferredLyricsProviderKey = stringPreferencesKey("lyricsProvider")
 val LyricsProviderOrderKey = stringPreferencesKey("lyricsProviderOrder")
+// on: the provider order above decides, off: the lyrics with the most features win and the order only breaks ties
+val LyricsOrderOverrideKey = booleanPreferencesKey("lyricsOrderOverride")
 val QueueEditLockKey = booleanPreferencesKey("queueEditLock")
 val ShowWrappedCardKey = booleanPreferencesKey("show_wrapped_card")
 val WrappedSeenKey = booleanPreferencesKey("wrapped_seen")
@@ -647,7 +717,6 @@ enum class PreferredLyricsProvider {
     BETTER_LYRICS,
     SIMPMUSIC,
     YOULYPLUS,
-    PAXSENIX,
 }
 
 enum class PlayerButtonsStyle {
@@ -682,18 +751,10 @@ enum class PlayerCoverStyle {
     TURNTABLE,
 }
 
-/**
- * Whole-player presets, picked in the player selector (hold the player, or "edit player").
- *
- * The flagship [DEFAULT] can be edited, [TURNTABLE] (the flagship around a record player) has
- * its disc label and [POSTER] its visualizer; the others are complete designs of their own,
- * each of which can be turned sideways from its menu.
- */
+// whole player presets picked in the player selector, the flagship can be edited, the turntable has its disc label and the poster its visualizer, and the others are complete designs of their own that can each be turned sideways
 enum class PlayerStyle(val displayName: String, val selectorName: String) {
     // the flagship as it is now: frosted cover fade, moving cover colours, the new buttons and bottom bar
     FLAGSHIP("Flagship", "Flagship"),
-    // the flagship before its layout refresh, kept as a variant under it in the selector
-    CLASSIC("Classic", "Classic"),
     /** the flagship with a record player for its cover, whose arm is the seek bar */
     TURNTABLE("Turntable", "Turntable"),
     // the song's youtube video across the whole screen, turned sideways, with its lyrics in a pane
@@ -710,16 +771,16 @@ enum class PlayerStyle(val displayName: String, val selectorName: String) {
     // a look module's own player, drawn from its layout; kept last so the others keep their places, and only offered while such a module is on
     MODULE("Module", "Module");
 
-    val editable: Boolean get() = this == FLAGSHIP || this == CLASSIC || this == TURNTABLE || this == POSTER || this == IPOD || isBedside
+    val editable: Boolean get() = this == FLAGSHIP || this == TURNTABLE || this == POSTER || this == IPOD || isBedside
 
     // the two nightstand styles share their sheet, their night look and their lock screen rules
     val isBedside: Boolean get() = this == BEDSIDE || this == BEDSIDE_TILES
 
     /** drawn by the flagship's own player (cover, controls, card), not a design of its own */
-    val flagshipFamily: Boolean get() = this == FLAGSHIP || this == CLASSIC || this == TURNTABLE
+    val flagshipFamily: Boolean get() = this == FLAGSHIP || this == TURNTABLE
 
-    // the two flagships the full editor works on: cover, middle part, controls and bottom bar
-    val hasFullEditor: Boolean get() = this == FLAGSHIP || this == CLASSIC
+    // the flagship the full editor works on: cover, middle part, controls and bottom bar
+    val hasFullEditor: Boolean get() = this == FLAGSHIP
 
     // the styles whose menu has a rotate button, each with a landscape layout of its own to turn into
     val turnable: Boolean get() = this == TURNTABLE || this == POSTER || this == TIMELINE || this == LYRICS || this == MODULE || isBedside
@@ -735,27 +796,50 @@ enum class PlayerStyle(val displayName: String, val selectorName: String) {
         fun fromStored(name: String?): PlayerStyle? = when (name) {
             "SIMPLE", "SIMPLE_COMPACT" -> TIMELINE
             "LYRICS_ABSTRACT" -> LYRICS
-            // everyone on the old flagship moves to the new one once; picking classic later sticks
-            "DEFAULT" -> FLAGSHIP
+            // everyone on the old default or removed classic moves to flagship
+            "DEFAULT", "CLASSIC" -> FLAGSHIP
             else -> null
         }
 
         // the selector's columns, each look with its variants stacked under it, a swipe down away
         val selectorColumns: List<List<PlayerStyle>> = listOf(
-            listOf(FLAGSHIP, CLASSIC),
+            listOf(FLAGSHIP),
             listOf(TURNTABLE),
             listOf(VIDEO),
             listOf(IPOD),
             // the tiles first, the single big clock a swipe down under them
             listOf(BEDSIDE_TILES, BEDSIDE),
             listOf(POSTER),
-            // the lyrics stage sits under the timeline, the way the classic sits under the flagship
+            // the lyrics stage sits under the timeline
             listOf(TIMELINE, LYRICS),
         )
     }
 }
 
 val PlayerStyleKey = stringPreferencesKey("playerStyle")
+
+// lock screen players picked from the lock screen side of the selector pill; OFF keeps the phone's own lock screen
+enum class LockScreenStyle(val displayName: String, val selectorName: String) {
+    OFF("Off", "Off"),
+    FLAGSHIP("Flagship", "Flagship"),
+    TURNTABLE("Turntable", "Turntable"),
+    MODULE("Module", "Module");
+
+    companion object {
+        // built-in lock screen cards in the selector, Flagship and Turntable first and Off at the end
+        val selectorColumns: List<List<LockScreenStyle>> = listOf(
+            listOf(FLAGSHIP),
+            listOf(TURNTABLE),
+            listOf(OFF),
+        )
+    }
+}
+
+val LockScreenStyleKey = stringPreferencesKey("lockScreenStyle")
+// whether the flagship lock screen shows the transport row under the progress bar (legacy key kept for compatibility)
+val LockScreenFlagshipControlsKey = booleanPreferencesKey("lockScreenFlagshipControls")
+// whether the lock screen player keeps the display awake (always on) while showing
+val LockScreenAlwaysOnKey = booleanPreferencesKey("lockScreenAlwaysOn")
 
 // the tv's "flagship square": the flagship with its whole cover as a rounded square
 val TvFlagshipSquareKey = booleanPreferencesKey("tvFlagshipSquare")
@@ -845,6 +929,8 @@ enum class FlagshipTransportLayout {
     THREE,
     // ten seconds back and forward on the outside, play in a white circle
     TEN_SECONDS,
+    // queue and repeat on the outside, play in a white circle
+    QUEUE_REPEAT,
 }
 
 val FlagshipTransportLayoutKey = stringPreferencesKey("flagshipTransportLayout")
@@ -866,14 +952,7 @@ val ButtonStyleKey = stringPreferencesKey("buttonStyle")
 
 val PlayerCoverStyleKey = stringPreferencesKey("playerCoverStyle")
 
-/**
- * Cover style to use when the user has not picked one.
- *
- * Edge-to-edge art leans on the backdrop blur behind it to separate the cover from the controls,
- * and that blur needs API 31. Below that the full-bleed art runs straight under the chrome with
- * nothing softening it, so squared reads far better there. This is only the *default* - an
- * explicit choice in Player customise still wins on every device.
- */
+// cover style to use when the user hasn't picked one, edge to edge art leans on the backdrop blur which needs api 31, so below that squared reads far better, and an explicit choice still wins on every device
 val DefaultPlayerCoverStyle: PlayerCoverStyle
     get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         PlayerCoverStyle.EDGE_TO_EDGE
@@ -888,6 +967,9 @@ val DiscRotatingAnimationKey = booleanPreferencesKey("discRotatingAnimation")
 val DiscRealisticModeKey = booleanPreferencesKey("discRealisticMode")
 
 val DiscNameKey = stringPreferencesKey("discName")
+
+/** how far the squared and edge to edge covers fill their box: 1 crops to fill it, 0 shows the whole picture */
+val PlayerCoverZoomKey = floatPreferencesKey("playerCoverZoom")
 
 enum class PlayerTextContent {
     MUSIC_NAME,
@@ -909,6 +991,12 @@ val ShowLyricsKey = booleanPreferencesKey("showLyrics")
 val SwipeLyricsKey = booleanPreferencesKey("swipeLyrics")
 // the line being sung shown as the title and cover on android auto's player while a car is connected, on unless turned off
 val CarLyricsKey = booleanPreferencesKey("carLyrics")
+// the line being sung as the song title in the media notification and on the lock screen; off by default since other apps reading what's playing see it too
+val NotificationLyricsKey = booleanPreferencesKey("notificationLyrics")
+// the line being sung on the phone's island: an android 16 live update, or the session's title on vivo's origin island; off by default
+val IslandLyricsKey = booleanPreferencesKey("islandLyrics")
+// how far ahead of the song hyperos's super island is sent its line, to make up for the moment it takes to redraw
+val IslandLyricsLeadKey = intPreferencesKey("islandLyricsLeadMs")
 // the line being sung floating over other apps in a little pill, off until turned on and allowed to draw over them
 val FloatingLyricsKey = booleanPreferencesKey("floatingLyrics")
 // where the floating lyrics pill was left on screen, in px from the top left; missing until it's first moved
@@ -922,6 +1010,8 @@ val LyricsClickKey = booleanPreferencesKey("lyricsClick")
 val LyricsWaveAnimationKey = booleanPreferencesKey("lyricsWaveAnimation")
 
 val LyricsHighBloomKey = booleanPreferencesKey("lyricsHighBloom")
+// resting lyric lines soft-lit onto the cover background instead of plain grey, on until turned off
+val LyricsSoftLightKey = booleanPreferencesKey("lyricsSoftLight")
 val LyricsScrollKey = booleanPreferencesKey("lyricsScrollKey")
 val LyricsRomanizeJapaneseKey = booleanPreferencesKey("lyricsRomanizeJapanese")
 val LyricsRomanizeKoreanKey = booleanPreferencesKey("lyricsRomanizeKorean")
@@ -944,6 +1034,28 @@ val OpenRouterBaseUrlKey = stringPreferencesKey("openRouterBaseUrl")
 val OpenRouterModelKey = stringPreferencesKey("openRouterModel")
 val TranslateModeKey = stringPreferencesKey("translateMode")
 val TranslateLanguageKey = stringPreferencesKey("translateLanguage")
+// the letters readings are written in: "latin" (romaji, pinyin) or "hangul" (how japanese and chinese sound, in korean letters)
+val LyricsReadingScriptKey = stringPreferencesKey("lyricsReadingScript")
+
+fun defaultReadingScript(): String = if (java.util.Locale.getDefault().language == "ko") "hangul" else "latin"
+
+// a language's readings switch before anyone touches it: on, except korean for someone using the app in korean, who reads hangul already
+fun defaultRomanize(key: Preferences.Key<Boolean>): Boolean = !(key == LyricsRomanizeKoreanKey && java.util.Locale.getDefault().language == "ko")
+
+// extra wishes added to the AI's translation prompt, like "casual speech" or "keep it singable"
+val TranslateInstructionsKey = stringPreferencesKey("translateInstructions")
+
+// the translation target before one is picked: the app's own language, it used to be english for everyone
+fun defaultTranslateLanguage(): String {
+    val locale = java.util.Locale.getDefault()
+    return when (locale.language) {
+        "zh" -> if (locale.country in setOf("TW", "HK", "MO") || locale.script == "Hant") "zh-TW" else "zh-CN"
+        "he" -> "iw"
+        "fil" -> "tl"
+        "" -> "en"
+        else -> locale.language
+    }
+}
 /** Language the lyrics are translated FROM; "auto" lets the translator detect it. */
 val TranslateSourceLanguageKey = stringPreferencesKey("translateSourceLanguage")
 // a video's own uploaded translation is used as the lyrics translation when it has one (settings > general)
@@ -956,10 +1068,7 @@ val LyricsGlowEffectKey = booleanPreferencesKey("lyricsGlowEffect")
 val AppleMusicLyricsBlurKey = booleanPreferencesKey("appleMusicLyricsBlur")
 val LyricsStandardBlurKey = booleanPreferencesKey("lyricsStandardBlur")
 
-/**
- * How the active lyric line animates. A new key rather than [LyricsAnimationStyleKey]: that one
- * belonged to renderers that no longer exist and may still hold their old values on upgrade.
- */
+// how the active lyric line animates, a new key since the old one belonged to renderers that no longer exist and may still hold old values on upgrade
 val LyricsMotionStyleKey = stringPreferencesKey("lyricsMotionStyle")
 
 // risesWords: words rise and lines cascade (style 1's motion), shaded: the agsl glow and wave run on top
@@ -1010,6 +1119,26 @@ val SwipeThumbnailKey = booleanPreferencesKey("swipeThumbnail")
 val RotatingThumbnailKey = booleanPreferencesKey("rotatingThumbnail")
 val CanvasThumbnailAnimationKey = booleanPreferencesKey("canvasThumbnailAnimation")
 val CanvasWifiOnlyKey = booleanPreferencesKey("canvasWifiOnly")
+// animated covers play the sharpest version there is (apple's go up to 4k); off, or with data saver on, they play a lighter one
+val CanvasBestQualityKey = booleanPreferencesKey("canvasBestQuality")
+// keeps which animated cover each song has and its video on the phone, so covers seen before start at once and skip the lookups; on by default
+val KeepCanvasesKey = booleanPreferencesKey("keepCanvases")
+// which canvas sources get asked first; spotify only joins once it's turned on and signed in on its own page
+val CanvasOrderKey = stringPreferencesKey("canvasOrder")
+// the canvas sources in the order people dragged them (apple_music, tidal, spotify), filled once from the old six-way order
+val CanvasSourcesKey = stringPreferencesKey("canvasSources")
+val SpotifyCanvasKey = booleanPreferencesKey("spotifyCanvas")
+
+enum class CanvasSource { APPLE_MUSIC, TIDAL, SPOTIFY }
+
+enum class CanvasOrder(val sources: List<CanvasSource>) {
+    APPLE_TIDAL_SPOTIFY(listOf(CanvasSource.APPLE_MUSIC, CanvasSource.TIDAL, CanvasSource.SPOTIFY)),
+    APPLE_SPOTIFY_TIDAL(listOf(CanvasSource.APPLE_MUSIC, CanvasSource.SPOTIFY, CanvasSource.TIDAL)),
+    TIDAL_APPLE_SPOTIFY(listOf(CanvasSource.TIDAL, CanvasSource.APPLE_MUSIC, CanvasSource.SPOTIFY)),
+    TIDAL_SPOTIFY_APPLE(listOf(CanvasSource.TIDAL, CanvasSource.SPOTIFY, CanvasSource.APPLE_MUSIC)),
+    SPOTIFY_APPLE_TIDAL(listOf(CanvasSource.SPOTIFY, CanvasSource.APPLE_MUSIC, CanvasSource.TIDAL)),
+    SPOTIFY_TIDAL_APPLE(listOf(CanvasSource.SPOTIFY, CanvasSource.TIDAL, CanvasSource.APPLE_MUSIC)),
+}
 /** The player's format badge beside the title (OPUS, AAC, FLAC...) */
 val ShowFormatBadgeKey = booleanPreferencesKey("showFormatBadge")
 /** The badge also says the stream's sample rate */
@@ -1030,6 +1159,8 @@ enum class SearchSource {
 
 val VisitorDataKey = stringPreferencesKey("visitorData")
 val DataSyncIdKey = stringPreferencesKey("dataSyncId")
+val AuthUserKey = stringPreferencesKey("authUser")
+val PageIdKey = stringPreferencesKey("pageId")
 val InnerTubeCookieKey = stringPreferencesKey("innerTubeCookie")
 val AccountNameKey = stringPreferencesKey("accountName")
 val AccountEmailKey = stringPreferencesKey("accountEmail")
@@ -1282,12 +1413,7 @@ val EnableMonochromePlaybackBackendKey = booleanPreferencesKey("enableMonochrome
 val MonochromePlaybackApiUrlKey = stringPreferencesKey("monochromePlaybackApiUrl")
 val MonochromePlaybackApiTokenKey = stringPreferencesKey("monochromePlaybackApiToken")
 
-/**
- * Last Turnstile session JWT and its expiry, persisted so a solved challenge survives a restart.
- *
- * Without this the token lived only in memory, so every cold start paid a fresh WebView challenge
- * before Monochrome could play anything - which is what made it feel like it never loaded.
- */
+// last turnstile session token and its expiry saved so a solved challenge survives a restart, without it every cold start paid a fresh webview challenge before monochrome could play
 val MonochromeTurnstileJwtKey = stringPreferencesKey("monochromeTurnstileJwt")
 val MonochromeTurnstileJwtExpiryKey = longPreferencesKey("monochromeTurnstileJwtExpiry")
 
@@ -1309,19 +1435,25 @@ val AmazonMusicInstancesKey = stringPreferencesKey("amazon_music_instances_list"
 val StreamingInstancesKey = stringPreferencesKey("streamingInstances")
 val QobuzInstancesKey = stringPreferencesKey("qobuzInstances")
 val MonochromeInstancesKey = stringPreferencesKey("monochromeInstances")
+// the monochrome support sheet: songs played from it on the day counted, that day, and the day & play milestone the sheet last came up for
+val MonochromeSongsTodayKey = intPreferencesKey("monochromeSongsToday")
+val MonochromeSongsDayKey = longPreferencesKey("monochromeSongsDay")
+val MonochromeSupportShownDayKey = longPreferencesKey("monochromeSupportShownDay")
+val MonochromeSupportShownCountKey = intPreferencesKey("monochromeSupportShownCount")
 
 val MusicHapticsEnabledKey = booleanPreferencesKey("musicHapticsEnabled")
 val MusicHapticsSensitivityKey = stringPreferencesKey("musicHapticsSensitivity")
 val HapticFocusKey = stringPreferencesKey("hapticFocus")
+// tactile feedback across app controls (buttons, tabs, switches, player), on by default with gentle intensity
+val HapticsEnabledKey = booleanPreferencesKey("uiHapticsEnabled")
+val HapticStrengthKey = stringPreferencesKey("uiHapticStrength")
+
+enum class HapticStrength { GENTLE, STRONG }
 val HideAudioQualityBadgeKey = booleanPreferencesKey("hideAudioQualityBadge")
 
 val DisableBlurKey = booleanPreferencesKey("disableBlur")
 
-/**
- * How much work the glass blur does. Low is the lighter glass from before 8.1: the bottom bar
- * blurs only what's right under it with no grain on top, and glass draws its backdrop at a lower
- * resolution. High is the newer frosted glass.
- */
+// how much work the glass blur does, low is the lighter glass from before 8.1 that blurs only what's right under the bar with no grain and a lower resolution backdrop, high is the newer frosted glass
 val BlurQualityKey = stringPreferencesKey("blurQuality")
 
 enum class BlurQuality { LOW, HIGH }
@@ -1349,8 +1481,6 @@ const val PlayerStatusBarDefault = false
 // the phone's navigation bar under the open player, off hides it like the player always has
 val PlayerNavBarKey = booleanPreferencesKey("playerNavBar")
 const val PlayerNavBarDefault = false
-// settings rows show only their titles, holding a row still shows what it does
-val HideSettingsDescriptionsKey = booleanPreferencesKey("hideSettingsDescriptions")
 // no update popup on home and no update notification, the updater page still shows what's new when opened
 val HideUpdateNoticeKey = booleanPreferencesKey("hideUpdateNotice")
 val AudioQualityBadgeDevKey = booleanPreferencesKey("audioQualityBadgeDev")
@@ -1360,6 +1490,11 @@ val ForceYtBackdropBlur1500Key = booleanPreferencesKey("forceYtBackdropBlur1500"
 val OfflineModeKey = booleanPreferencesKey("offlineMode")
 val DisableAiFilterKey = booleanPreferencesKey("disableAiFilter")
 val SetupImportCompletedKey = booleanPreferencesKey("setupImportCompleted")
+val HideLibraryImportBannerKey = booleanPreferencesKey("hideLibraryImportBanner")
+// folders switched off on the music folders page, one path a line; their songs stay in the library but leave the local tab
+val HiddenLocalFoldersKey = stringPreferencesKey("hiddenLocalFolders")
+// how the local tab shows its folders: cards, a tree or every folder in one list
+val LocalFolderViewKey = stringPreferencesKey("localFolderView")
 
 val LastKnownVersionNameKey = stringPreferencesKey("lastKnownVersionName")
 val LastDonateShownTimeKey = longPreferencesKey("lastDonateShownTime")
@@ -1374,3 +1509,19 @@ val DonateOpenPromptAtKey = longPreferencesKey("donateOpenPromptAt")
 // one-off lyrics cache clears (App.kt). raise LyricsCacheWipeGeneration to clear it again in a later release
 val LyricsCacheWipeKey = intPreferencesKey("lyricsCacheWipe")
 const val LyricsCacheWipeGeneration = 1
+val DiscordCanvasFpsKey = intPreferencesKey("discordPresenceCanvasFps")
+val DiscordCanvasSizeKey = intPreferencesKey("discordPresenceCanvasSize")
+
+// which version of the module store's terms was agreed to; 0 means never, and a newer version asks again
+val ModuleStoreTermsKey = intPreferencesKey("moduleStoreTerms")
+
+// experimental: the module store answers as it would a fork, to see that page without building one
+val SimulateForkKey = booleanPreferencesKey("simulateFork")
+
+val AppFontModeKey = stringPreferencesKey("appFontMode")
+val CustomFontIdKey = stringPreferencesKey("customFontId")
+val CustomFontNameKey = stringPreferencesKey("customFontName")
+val FontCustomizerConfigKey = stringPreferencesKey("fontCustomizerConfig")
+
+// true = redesigned grid settings layout (default), false = classic list layout
+val SettingsGridViewKey = booleanPreferencesKey("settingsGridView")

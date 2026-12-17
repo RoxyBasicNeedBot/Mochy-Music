@@ -3,11 +3,11 @@
 package com.mochyy.mochymusic.extensions
 
 import android.os.Bundle
-import androidx.core.net.toUri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata.MEDIA_TYPE_MUSIC
-import com.music.innertube.models.SongItem
+import com.mochyy.mochymusic.module.catalog.SongItem
 import com.mochyy.mochymusic.db.entities.Song
+import com.mochyy.mochymusic.importer.LocalArtwork
 import com.mochyy.mochymusic.models.MediaMetadata
 import com.mochyy.mochymusic.models.toMediaMetadata
 import com.mochyy.mochymusic.songedit.SongEdits
@@ -25,7 +25,8 @@ fun Song.toMediaItem() = MediaItem.Builder()
             .setTitle(song.title)
             .setSubtitle(artists.joinToString { it.name })
             .setArtist(artists.joinToString { it.name })
-            .setArtworkUri(song.thumbnailUrl?.toUri())
+            // a local cover goes out as a link android auto and widgets can open, not a file inside mochy's own folder
+            .setArtworkUri(LocalArtwork.shareableUri(song.thumbnailUrl))
             .setAlbumTitle(song.albumName)
             .setAlbumArtist(artists.firstOrNull()?.name)
             .setDisplayTitle(song.title)
@@ -55,7 +56,7 @@ private fun MediaMetadata.buildMediaItem() = MediaItem.Builder()
             .setTitle(title)
             .setSubtitle(artists.joinToString { it.name })
             .setArtist(artists.joinToString { it.name })
-            .setArtworkUri(thumbnailUrl?.toUri())
+            .setArtworkUri(LocalArtwork.shareableUri(thumbnailUrl))
             .setAlbumTitle(album?.title)
             .setAlbumArtist(artists.firstOrNull()?.name)
             .setDisplayTitle(title)
@@ -69,11 +70,7 @@ private fun MediaMetadata.buildMediaItem() = MediaItem.Builder()
     )
     .build()
 
-/**
- * Flags a song the infinite queue lined up on its own (the queue's "Autoplay" section), as
- * opposed to one the user queued. Kept in the media metadata extras so it travels with the item
- * through the player's timeline.
- */
+// flags a song the infinite queue lined up on its own, the queue's autoplay section, as opposed to one the user queued, kept in the media metadata extras so it travels with the item through the player's timeline
 private const val AutoplayExtra = "mochy.autoplay"
 
 val MediaItem.isAutoplay: Boolean
@@ -82,6 +79,20 @@ val MediaItem.isAutoplay: Boolean
 fun MediaItem.withAutoplay(autoplay: Boolean): MediaItem {
     if (isAutoplay == autoplay) return this
     val extras = Bundle(mediaMetadata.extras ?: Bundle()).apply { putBoolean(AutoplayExtra, autoplay) }
+    return buildUpon()
+        .setMediaMetadata(mediaMetadata.buildUpon().setExtras(extras).build())
+        .build()
+}
+
+// flags a song the user queued by hand with add to queue or play next, as opposed to one that came with the queue they started or one autoplay lined up, these are the queue's next in queue songs which play ahead of everything else and starting another song doesn't drop them
+private const val ManualQueueExtra = "mochy.manualqueue"
+
+val MediaItem.isManualQueued: Boolean
+    get() = mediaMetadata.extras?.getBoolean(ManualQueueExtra, false) == true
+
+fun MediaItem.withManualQueued(manual: Boolean): MediaItem {
+    if (isManualQueued == manual) return this
+    val extras = Bundle(mediaMetadata.extras ?: Bundle()).apply { putBoolean(ManualQueueExtra, manual) }
     return buildUpon()
         .setMediaMetadata(mediaMetadata.buildUpon().setExtras(extras).build())
         .build()

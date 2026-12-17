@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -46,6 +47,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -54,6 +56,8 @@ import androidx.media3.common.Player
 import com.mochyy.mochymusic.LocalPlayerConnection
 import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.constants.FlagshipTransportLayout
+import com.mochyy.mochymusic.ui.component.HapticCue
+import com.mochyy.mochymusic.ui.component.LocalMochyHaptics
 import com.mochyy.mochymusic.ui.component.tapOrHold
 import com.mochyy.mochymusic.ui.player.HoldFastFactor
 import com.mochyy.mochymusic.ui.player.HoldSlowFactor
@@ -69,10 +73,13 @@ private const val DesignWidth = 1172f
 private val ThreeCentres = floatArrayOf(0.215f, 0.5f, 0.785f)
 private val TenCentres = floatArrayOf(0.1485f, 0.2981f, 0.5f, 0.7019f, 0.8507f)
 
-// the ten second row's white circle and its round arrows, in design units
+// the ten second row's white circle and its outer icons, in design units
 private const val TenCircle = 187f
 private const val TenIconWidth = 100f
 private const val TenIconHeight = 99f
+private const val QueueIconSize = 96f
+private const val RepeatIconWidth = 80f
+private const val RepeatIconHeight = 65f
 
 // how far a ten second skip goes
 private const val TenSecondsMs = 10_000L
@@ -85,10 +92,14 @@ private val TenSkipTouch = 58.dp
 fun FlagshipTransportRow(
     layout: FlagshipTransportLayout,
     modifier: Modifier = Modifier,
+    queueOpen: Boolean = false,
+    onQueue: () -> Unit = {},
+    // tighter sizing for compact landscape columns so buttons never collide
+    compact: Boolean = false,
 ) {
     val playerConnection = LocalPlayerConnection.current ?: return
     val transportState by playerConnection.uiState.transportState.collectAsState()
-    val shapes = rememberTransportShapes(small = layout == FlagshipTransportLayout.TEN_SECONDS)
+    val shapes = rememberTransportShapes(small = layout != FlagshipTransportLayout.THREE)
 
     val holdSpeed = remember(playerConnection) { HoldSpeed(playerConnection.player) }
     // a hold that outlives the row (the player closed under the finger) still lets go
@@ -105,8 +116,11 @@ fun FlagshipTransportRow(
     val ended = transportState.playbackState == Player.STATE_ENDED
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        // one design unit, so the whole row keeps the design's proportions on any screen
-        val unit = (maxWidth / DesignWidth).coerceIn(0.27.dp, 0.42.dp)
+        // scale down cleanly on narrow landscape columns so adjacent buttons never overlap
+        val unit = (maxWidth / DesignWidth).coerceIn(if (compact) 0.14.dp else 0.18.dp, 0.42.dp)
+        val threeTouch = minOf(if (compact) 50.dp else ButtonTouch, maxWidth * 0.27f).coerceAtLeast(36.dp)
+        val fiveSkipTouch = minOf(if (compact) 42.dp else TenSkipTouch, maxWidth * 0.145f).coerceAtLeast(32.dp)
+        val fiveOuterTouch = minOf(if (compact) 40.dp else 56.dp, maxWidth * 0.145f).coerceAtLeast(32.dp)
         when (layout) {
             FlagshipTransportLayout.THREE -> {
                 SlotRow(ThreeCentres) {
@@ -118,10 +132,11 @@ fun FlagshipTransportRow(
                         onHoldEnd = holdSpeed::end,
                         holdLabel = "0.5×", holdPulseMs = 900L,
                         description = stringResource(R.string.flagship_previous),
+                        touch = threeTouch,
                     )
                     PlayButton(
                         shapes = shapes, unit = unit, playing = transportState.isPlaying, ended = ended,
-                        circle = false, onClick = onPlayPause,
+                        circle = false, onClick = onPlayPause, touch = threeTouch,
                     )
                     SkipButton(
                         shapes = shapes, unit = unit, backwards = false,
@@ -131,22 +146,34 @@ fun FlagshipTransportRow(
                         onHoldEnd = holdSpeed::end,
                         holdLabel = "2×", holdPulseMs = 420L,
                         description = stringResource(R.string.flagship_next),
+                        touch = threeTouch,
                     )
                 }
             }
-            FlagshipTransportLayout.TEN_SECONDS -> {
+            FlagshipTransportLayout.TEN_SECONDS, FlagshipTransportLayout.QUEUE_REPEAT -> {
                 val skipUnit = unit
-                val circle = unit * TenCircle
+                val circle = (unit * TenCircle).coerceAtMost(maxWidth * 0.19f)
+                val playPad = minOf(if (compact) 6.dp else 14.dp, maxWidth * 0.025f)
                 SlotRow(TenCentres) {
-                    TenSecondsButton(
-                        forward = false,
-                        iconSize = DpSize(unit * TenIconWidth, unit * TenIconHeight),
-                        onClick = {
-                            val player = playerConnection.player
-                            playerConnection.seekTo((player.currentPosition - TenSecondsMs).coerceAtLeast(0L))
-                        },
-                        description = stringResource(R.string.flagship_back_ten),
-                    )
+                    if (layout == FlagshipTransportLayout.TEN_SECONDS) {
+                        TenSecondsButton(
+                            forward = false,
+                            iconSize = DpSize(unit * TenIconWidth, unit * TenIconHeight),
+                            onClick = {
+                                playerConnection.seekTo((playerConnection.effectivePositionMs - TenSecondsMs).coerceAtLeast(0L))
+                            },
+                            description = stringResource(R.string.flagship_back_ten),
+                            touch = fiveOuterTouch,
+                        )
+                    } else {
+                        QueueButton(
+                            active = queueOpen,
+                            iconSize = DpSize(unit * QueueIconSize, unit * QueueIconSize),
+                            onClick = onQueue,
+                            description = stringResource(R.string.flagship_queue),
+                            touch = fiveOuterTouch,
+                        )
+                    }
                     SkipButton(
                         shapes = shapes, unit = skipUnit, backwards = true,
                         enabled = transportState.canSkipPrevious,
@@ -155,12 +182,12 @@ fun FlagshipTransportRow(
                         onHoldEnd = holdSpeed::end,
                         holdLabel = "0.5×", holdPulseMs = 900L,
                         description = stringResource(R.string.flagship_previous),
-                        touch = TenSkipTouch,
+                        touch = fiveSkipTouch,
                     )
                     PlayButton(
                         shapes = shapes, unit = unit,
                         playing = transportState.isPlaying, ended = ended,
-                        circle = true, circleSize = circle, onClick = onPlayPause,
+                        circle = true, circleSize = circle, onClick = onPlayPause, touch = circle + playPad,
                     )
                     SkipButton(
                         shapes = shapes, unit = skipUnit, backwards = false,
@@ -170,18 +197,28 @@ fun FlagshipTransportRow(
                         onHoldEnd = holdSpeed::end,
                         holdLabel = "2×", holdPulseMs = 420L,
                         description = stringResource(R.string.flagship_next),
-                        touch = TenSkipTouch,
+                        touch = fiveSkipTouch,
                     )
-                    TenSecondsButton(
-                        forward = true,
-                        iconSize = DpSize(unit * TenIconWidth, unit * TenIconHeight),
-                        onClick = {
-                            val player = playerConnection.player
-                            val duration = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-                            playerConnection.seekTo((player.currentPosition + TenSecondsMs).coerceAtMost(duration))
-                        },
-                        description = stringResource(R.string.flagship_forward_ten),
-                    )
+                    if (layout == FlagshipTransportLayout.TEN_SECONDS) {
+                        TenSecondsButton(
+                            forward = true,
+                            iconSize = DpSize(unit * TenIconWidth, unit * TenIconHeight),
+                            onClick = {
+                                val duration = playerConnection.effectiveDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                playerConnection.seekTo((playerConnection.effectivePositionMs + TenSecondsMs).coerceAtMost(duration))
+                            },
+                            description = stringResource(R.string.flagship_forward_ten),
+                            touch = fiveOuterTouch,
+                        )
+                    } else {
+                        RepeatButton(
+                            repeatMode = transportState.repeatMode,
+                            iconSize = DpSize(unit * RepeatIconWidth, unit * RepeatIconHeight),
+                            onClick = playerConnection::toggleRepeat,
+                            description = stringResource(R.string.flagship_repeat),
+                            touch = fiveOuterTouch,
+                        )
+                    }
                 }
             }
         }
@@ -226,7 +263,9 @@ private fun PlayButton(
     circle: Boolean,
     onClick: () -> Unit,
     circleSize: Dp = 0.dp,
+    touch: Dp = ButtonTouch,
 ) {
+    val haptics = LocalMochyHaptics.current
     val source = remember { MutableInteractionSource() }
     val press = pressScale(source)
     val glyph = rememberPlayGlyph(playing)
@@ -235,13 +274,16 @@ private fun PlayButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(if (circle) circleSize + 14.dp else ButtonTouch)
+            .size(if (circle) touch else touch)
             .graphicsLayer {
                 val s = press()
                 scaleX = s
                 scaleY = s
             }
-            .clickable(interactionSource = source, indication = RemoteFocus, onClick = onClick)
+            .clickable(interactionSource = source, indication = RemoteFocus) {
+                haptics.play(if (playing && !ended) HapticCue.PAUSE else HapticCue.PLAY)
+                onClick()
+            }
             .semantics {
                 contentDescription = description
                 role = Role.Button
@@ -250,7 +292,7 @@ private fun PlayButton(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(if (circle) circleSize else ButtonTouch)
+                .size(if (circle) circleSize else touch)
                 .then(
                     if (circle) {
                         // the white circle squashes and bounces along with its glyph
@@ -299,6 +341,7 @@ private fun SkipButton(
     touch: Dp = ButtonTouch,
 ) {
     val scope = rememberCoroutineScope()
+    val haptics = LocalMochyHaptics.current
     val cycle = remember { SkipCycleState() }
     val source = remember { MutableInteractionSource() }
     val press = pressScale(source)
@@ -310,11 +353,12 @@ private fun SkipButton(
             kotlinx.coroutines.delay(holdPulseMs)
         }
     }
-    val badge by animateFloatAsState(
+    val badgeState = animateFloatAsState(
         targetValue = if (holding) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.6f, stiffness = 520f),
         label = "flagshipHoldBadge",
     )
+    val showBadge by remember { androidx.compose.runtime.derivedStateOf { badgeState.value > 0.01f } }
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -328,6 +372,7 @@ private fun SkipButton(
             .tapOrHold(
                 enabled = enabled,
                 onTap = {
+                    haptics.play(HapticCue.SKIP)
                     scope.launch { cycle.step() }
                     onClick()
                 },
@@ -351,7 +396,7 @@ private fun SkipButton(
                 .fillMaxSize()
                 .drawBehind { drawSkipGlyph(shapes, cycle.phase(), unit.toPx(), Color.White, backwards) },
         )
-        if (badge > 0.01f) {
+        if (showBadge) {
             Text(
                 text = holdLabel,
                 color = Color.Black,
@@ -360,11 +405,12 @@ private fun SkipButton(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .graphicsLayer {
-                        alpha = badge.coerceIn(0f, 1f)
-                        val s = 0.6f + 0.4f * badge
+                        val b = badgeState.value
+                        alpha = b.coerceIn(0f, 1f)
+                        val s = 0.6f + 0.4f * b
                         scaleX = s
                         scaleY = s
-                        translationY = -(4.dp.toPx() + 12.dp.toPx() * badge)
+                        translationY = -(4.dp.toPx() + 12.dp.toPx() * b)
                     }
                     .clip(RoundedCornerShape(50))
                     .background(Color.White.copy(alpha = 0.92f))
@@ -381,21 +427,24 @@ private fun TenSecondsButton(
     iconSize: DpSize,
     onClick: () -> Unit,
     description: String,
+    touch: Dp = 56.dp,
 ) {
     val scope = rememberCoroutineScope()
+    val haptics = LocalMochyHaptics.current
     val spin = remember { Animatable(0f) }
     val source = remember { MutableInteractionSource() }
     val press = pressScale(source)
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(56.dp)
+            .size(touch)
             .graphicsLayer {
                 val s = press()
                 scaleX = s
                 scaleY = s
             }
             .clickable(interactionSource = source, indication = RemoteFocus) {
+                haptics.play(HapticCue.SKIP)
                 onClick()
                 scope.launch {
                     spin.animateTo(1f, tween(durationMillis = 120, easing = FastOutSlowInEasing))
@@ -423,21 +472,181 @@ private fun TenSecondsIcon(size: DpSize, spin: () -> Float = { 0f }) {
     )
 }
 
+@Composable
+private fun QueueButton(
+    active: Boolean,
+    iconSize: DpSize,
+    onClick: () -> Unit,
+    description: String,
+    touch: Dp = 56.dp,
+) {
+    val haptics = LocalMochyHaptics.current
+    val source = remember { MutableInteractionSource() }
+    val press = pressScale(source)
+    val lit by animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "flagshipQueueLit",
+    )
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(touch)
+            .graphicsLayer {
+                val s = press()
+                scaleX = s
+                scaleY = s
+            }
+            .clickable(interactionSource = source, indication = RemoteFocus) {
+                haptics.play(HapticCue.TAP)
+                onClick()
+            }
+            .semantics {
+                contentDescription = description
+                role = Role.Button
+            },
+    ) {
+        QueueIcon(iconSize)
+        ActiveDot(lit = { lit }, offsetY = iconSize.height / 2 + 5.dp)
+    }
+}
+
+@Composable
+private fun RepeatButton(
+    repeatMode: Int,
+    iconSize: DpSize,
+    onClick: () -> Unit,
+    description: String,
+    touch: Dp = 56.dp,
+) {
+    val scope = rememberCoroutineScope()
+    val haptics = LocalMochyHaptics.current
+    val spin = remember { Animatable(0f) }
+    val source = remember { MutableInteractionSource() }
+    val press = pressScale(source)
+    val active = repeatMode != Player.REPEAT_MODE_OFF
+    val lit by animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "flagshipRepeatLit",
+    )
+    val oneState = animateFloatAsState(
+        targetValue = if (repeatMode == Player.REPEAT_MODE_ONE) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 520f),
+        label = "flagshipRepeatOne",
+    )
+    val showOne by remember { androidx.compose.runtime.derivedStateOf { oneState.value > 0.01f } }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(touch)
+            .graphicsLayer {
+                val s = press()
+                scaleX = s
+                scaleY = s
+            }
+            .clickable(interactionSource = source, indication = RemoteFocus) {
+                haptics.play(if (repeatMode == Player.REPEAT_MODE_ONE) HapticCue.TOGGLE_OFF else HapticCue.TOGGLE_ON)
+                onClick()
+                scope.launch {
+                    spin.animateTo(1f, tween(durationMillis = 120, easing = FastOutSlowInEasing))
+                    spin.animateTo(0f, spring(dampingRatio = 0.4f, stiffness = 260f))
+                }
+            }
+            .semantics {
+                contentDescription = description
+                role = Role.Button
+            },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            RepeatIcon(iconSize, spin = { spin.value * 28f })
+            if (showOne) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 4.dp, y = 4.dp)
+                        .size(13.dp)
+                        .graphicsLayer {
+                            val s = oneState.value.coerceIn(0f, 1.2f)
+                            alpha = s.coerceIn(0f, 1f)
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .clip(CircleShape)
+                        .background(Color.White),
+                ) {
+                    Text(
+                        text = "1",
+                        color = Color.Black,
+                        fontSize = 8.sp,
+                        lineHeight = 8.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+        ActiveDot(lit = { lit }, offsetY = iconSize.height / 2 + 6.dp)
+    }
+}
+
+@Composable
+private fun ActiveDot(lit: () -> Float, offsetY: Dp) {
+    Box(
+        modifier = Modifier
+            .offset(y = offsetY)
+            .size(4.dp)
+            .graphicsLayer {
+                val a = lit()
+                alpha = a
+                scaleX = a
+                scaleY = a
+            }
+            .background(Color.White, CircleShape),
+    )
+}
+
+@Composable
+private fun QueueIcon(size: DpSize) {
+    Image(
+        painter = painterResource(R.drawable.flagship_queue),
+        contentDescription = null,
+        modifier = Modifier.size(size),
+    )
+}
+
+@Composable
+private fun RepeatIcon(size: DpSize, spin: () -> Float = { 0f }) {
+    Image(
+        painter = painterResource(R.drawable.repeat),
+        contentDescription = null,
+        colorFilter = ColorFilter.tint(Color.White),
+        modifier = Modifier
+            .size(size)
+            .graphicsLayer { rotationZ = spin() },
+    )
+}
+
 // a layout drawn small and still, for the editor's controls sheet
 @Composable
 fun TransportLayoutPreview(layout: FlagshipTransportLayout, modifier: Modifier = Modifier) {
-    val ten = layout == FlagshipTransportLayout.TEN_SECONDS
-    val shapes = rememberTransportShapes(small = ten)
+    val five = layout != FlagshipTransportLayout.THREE
+    val shapes = rememberTransportShapes(small = five)
     val still = remember { PlayGlyphState(playing = false) }
     val unit = 0.2.dp
     Row(
-        horizontalArrangement = Arrangement.spacedBy(if (ten) 12.dp else 22.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (five) 12.dp else 22.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier,
     ) {
-        if (ten) TenSecondsIcon(DpSize(unit * TenIconWidth, unit * TenIconHeight))
+        when (layout) {
+            FlagshipTransportLayout.TEN_SECONDS -> TenSecondsIcon(DpSize(unit * TenIconWidth, unit * TenIconHeight))
+            FlagshipTransportLayout.QUEUE_REPEAT -> QueueIcon(DpSize(unit * QueueIconSize, unit * QueueIconSize))
+            FlagshipTransportLayout.THREE -> {}
+        }
         StillSkip(shapes, unit, backwards = true)
-        if (ten) {
+        if (five) {
             Box(
                 modifier = Modifier
                     .size(unit * TenCircle)
@@ -453,7 +662,56 @@ fun TransportLayoutPreview(layout: FlagshipTransportLayout, modifier: Modifier =
             )
         }
         StillSkip(shapes, unit, backwards = false)
-        if (ten) TenSecondsIcon(DpSize(unit * TenIconWidth, unit * TenIconHeight))
+        when (layout) {
+            FlagshipTransportLayout.TEN_SECONDS -> TenSecondsIcon(DpSize(unit * TenIconWidth, unit * TenIconHeight))
+            FlagshipTransportLayout.QUEUE_REPEAT -> RepeatIcon(DpSize(unit * RepeatIconWidth, unit * RepeatIconHeight))
+            FlagshipTransportLayout.THREE -> {}
+        }
+    }
+}
+
+// the row at the live player's own size and spacing, still and playing, for setup's tutorial where there's no song to read
+@Composable
+internal fun TransportStill(layout: FlagshipTransportLayout, modifier: Modifier = Modifier) {
+    val five = layout != FlagshipTransportLayout.THREE
+    val shapes = rememberTransportShapes(small = five)
+    val playing = remember { PlayGlyphState(playing = true) }
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val unit = (maxWidth / DesignWidth).coerceIn(0.18.dp, 0.42.dp)
+        if (!five) {
+            SlotRow(ThreeCentres) {
+                StillSkip(shapes, unit, backwards = true)
+                Spacer(
+                    modifier = Modifier
+                        .size(ButtonTouch)
+                        .drawBehind { drawPlayGlyph(shapes, playing, unit.toPx(), Color.White) },
+                )
+                StillSkip(shapes, unit, backwards = false)
+            }
+            return@BoxWithConstraints
+        }
+        val circle = (unit * TenCircle).coerceAtMost(maxWidth * 0.19f)
+        SlotRow(TenCentres) {
+            if (layout == FlagshipTransportLayout.TEN_SECONDS) {
+                TenSecondsIcon(DpSize(unit * TenIconWidth, unit * TenIconHeight))
+            } else {
+                QueueIcon(DpSize(unit * QueueIconSize, unit * QueueIconSize))
+            }
+            StillSkip(shapes, unit, backwards = true)
+            Box(
+                modifier = Modifier
+                    .size(circle)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .drawBehind { drawPlayGlyph(shapes, playing, unit.toPx(), Color.Black) },
+            )
+            StillSkip(shapes, unit, backwards = false)
+            if (layout == FlagshipTransportLayout.TEN_SECONDS) {
+                TenSecondsIcon(DpSize(unit * TenIconWidth, unit * TenIconHeight))
+            } else {
+                RepeatIcon(DpSize(unit * RepeatIconWidth, unit * RepeatIconHeight))
+            }
+        }
     }
 }
 

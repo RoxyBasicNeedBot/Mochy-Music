@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -28,6 +29,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -36,6 +38,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -43,17 +46,14 @@ import kotlinx.coroutines.launch
 /** The pages that open over the player. Only one is ever open. */
 internal enum class PlayerPage { NONE, LYRICS, QUEUE }
 
-/**
- * Opening from the player: a little give at the end, so the page lands rather than stops. A fling
- * carries its speed into it (see [PlayerPageTransition.release]).
- */
-private val OpenSpring = spring<Float>(dampingRatio = 0.82f, stiffness = 230f, visibilityThreshold = 0.0005f)
+// opening from the player has a subtle tactile land, and a fling carries its speed smoothly into it
+internal val PlayerPageOpenSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 290f, visibilityThreshold = 0.0005f)
 
-/** Closing back into the card: no bounce - it settles into its slot. */
-private val CloseSpring = spring<Float>(dampingRatio = 1f, stiffness = 280f, visibilityThreshold = 0.0005f)
+/** Closing back into the card: critically-damped iOS settle into its slot. */
+internal val PlayerPageCloseSpring = spring<Float>(dampingRatio = 0.96f, stiffness = 340f, visibilityThreshold = 0.0005f)
 
-/** Switching straight from one page to the other, under a header that stays put. */
-private val SwitchTween = tween<Float>(durationMillis = 420, easing = CubicBezierEasing(0.4f, 0f, 0.2f, 1f))
+/** Switching straight from one page to the other, under a header that stays put: interruptible spring. */
+private val SwitchSpring = com.mochyy.mochymusic.ui.utils.MochyMotion.Morph
 
 /** A fling faster than this (progress per second) decides the direction on its own. */
 private const val FlingDecides = 1.4f
@@ -64,24 +64,10 @@ private const val ReleaseProjectionSec = 0.14f
 /** Past this (projected) the page opens; short of it, it falls back into the card. */
 private const val OpenThreshold = 0.38f
 
-/**
- * The most fling speed handed to the spring (progress per second). Enough to carry straight on,
- * not so much that a hard flick throws the rows far past their places before they settle.
- */
+// the most fling speed handed to the spring, enough to carry on but not so much that a hard flick throws the rows past their places
 private const val MaxCarriedVelocity = 4.5f
 
-/**
- * Drives the lyrics and queue pages.
- *
- * One [header] value carries the cover and title up into the page header. While a page is growing
- * out of the bottom card - opened from the player, or closing back into it - that page is *linked*:
- * its own progress is the header's, so the card, the header and the page are one motion and can't
- * drift apart. Switching from one page to the other unlinks them and crossfades the two pages under
- * a header that doesn't move.
- *
- * All the values are Animatables read in layer/draw blocks, so a transition runs without
- * recomposing the player every frame.
- */
+// drives the lyrics and queue pages, one header value carries the cover and title up and a page growing out of the card is linked to it so they move as one, all values are animatables read in layer and draw blocks
 @Stable
 internal class PlayerPageTransition(private val scope: CoroutineScope) {
     /** Where things are headed. */
@@ -96,30 +82,18 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
     var dragging by mutableStateOf(false)
         private set
 
-    /**
-     * The page being built before it starts to grow: mounted (invisible - at the card's size, its
-     * rows still faded out) for a couple of frames ahead of the open spring. Building a page of
-     * lyrics or the queue is its heaviest moment, and as the spring's first frames it made the
-     * open jump a third of the way at once instead of growing.
-     */
+    // the page being built befor it grows, mounted invisible at the card's size for a couple of frames ahead of the spring because building it as the spring's first frames made the open jump
     var preparing by mutableStateOf(PlayerPage.NONE)
         private set
 
-    /**
-     * True for a couple of frames as a page starts closing, while what the player shows again is
-     * built first - the card deck a page's immersive mode put away. Built as the close's first
-     * frames, it made the shrink and the controls' slide back in jump.
-     */
+    // true for a couple of frames as a page starts closing while the card deck is built frist, built as the close's first frames it made the shrink and controls jump
     var preparingClose by mutableStateOf(false)
         private set
 
     /** Whether closing has something to build first; the player sets this. */
     var closeNeedsPreparing: () -> Boolean = { false }
 
-    /**
-     * The page [page] was switched to from, when it was opened over the other one rather than from
-     * the player - where a swipe down ([back]) returns to. NONE when it grew out of the player.
-     */
+    // the page this one was switched from when it was opened over the other, where a swipe down returns to, none when it grew out of the player
     var previous by mutableStateOf(PlayerPage.NONE)
         private set
 
@@ -127,13 +101,13 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
     private val lyrics = Animatable(0f)
     private val queue = Animatable(0f)
     private var job: Job? = null
-    private var dragValue = 0f
+    private var dragValue by mutableFloatStateOf(0f)
 
     /** Cover and title moving into the header. Can run a hair past 1 when the open spring lands. */
-    val headerProgress: Float get() = header.value
+    val headerProgress: Float get() = if (dragging) dragValue else header.value
 
-    val lyricsProgress: Float get() = if (linked == PlayerPage.LYRICS) header.value else lyrics.value
-    val queueProgress: Float get() = if (linked == PlayerPage.QUEUE) header.value else queue.value
+    val lyricsProgress: Float get() = if (linked == PlayerPage.LYRICS) headerProgress else lyrics.value
+    val queueProgress: Float get() = if (linked == PlayerPage.QUEUE) headerProgress else queue.value
 
     fun progressOf(target: PlayerPage): Float = when (target) {
         PlayerPage.LYRICS -> lyricsProgress
@@ -144,12 +118,9 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
     /** True while [target] is growing out of (or back into) the card rather than crossfading. */
     fun isCardMorph(target: PlayerPage): Boolean = linked == target && target != PlayerPage.NONE
 
-    /**
-     * How far [target] has grown out of the card - unclamped, so the open spring's landing reaches
-     * the page's rows. 1 whenever the page isn't growing from the card (a crossfade, or open).
-     */
+    // how far the target has grown out of the card, unclamped so the open spring's landing reaches the rows, 1 when it isn't growing from the card
     fun cardMorphProgress(target: PlayerPage): Float =
-        if (isCardMorph(target)) header.value else 1f
+        if (isCardMorph(target)) headerProgress else 1f
 
     private fun animatableOf(target: PlayerPage) = if (target == PlayerPage.QUEUE) queue else lyrics
     private fun other(target: PlayerPage) = if (target == PlayerPage.QUEUE) PlayerPage.LYRICS else PlayerPage.QUEUE
@@ -159,13 +130,13 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
             close()
             return
         }
-        // Opened over the other page: remember it, so a swipe down can go back to it. Opened again
-        // while already showing, nothing changes.
+        // opened over the other page so remember it for a swipe down to go back, opened again while showing changes nothing
         if (page == PlayerPage.NONE) previous = PlayerPage.NONE
         else if (page != target) previous = page
         page = target
         job?.cancel()
         job = scope.launch {
+            finishDrag()
             if (linked == target || header.value < 0.001f) {
                 // From the player (or turning round mid-close): grow out of the card.
                 if (linked != target) {
@@ -174,29 +145,38 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
                     linked = target
                 }
                 if (header.value < 0.001f) {
-                    // From rest: build the page first - one frame composes and lays it out, the
-                    // next has it drawn - then grow it, so the spring starts on light frames
+                    // from rest build the page first, one frame to compose and lay it out and the next to draw it, then grow it so the spring starts on light frames
                     preparing = target
                     try {
                         withFrameNanos { }
                         withFrameNanos { }
-                        header.animateTo(1f, OpenSpring)
+                        header.animateTo(1f, PlayerPageOpenSpring)
                     } finally {
                         preparing = PlayerPage.NONE
                     }
                 } else {
-                    header.animateTo(1f, OpenSpring)
+                    header.animateTo(1f, PlayerPageOpenSpring)
                 }
             } else {
-                // From the other page: the header stays, the pages trade places.
+                // from the other page keep the header steady and pre warm the target page for two frames before crossfading
                 if (linked != PlayerPage.NONE) {
                     animatableOf(linked).snapTo(header.value.coerceIn(0f, 1f))
                     linked = PlayerPage.NONE
                 }
+                val needsPrewarm = animatableOf(target).value < 0.001f
+                if (needsPrewarm) {
+                    preparing = target
+                    try {
+                        withFrameNanos { }
+                        withFrameNanos { }
+                    } finally {
+                        preparing = PlayerPage.NONE
+                    }
+                }
                 coroutineScope {
-                    launch { header.animateTo(1f, OpenSpring) }
-                    launch { animatableOf(target).animateTo(1f, SwitchTween) }
-                    launch { animatableOf(other(target)).animateTo(0f, SwitchTween) }
+                    launch { header.animateTo(1f, PlayerPageOpenSpring) }
+                    launch { animatableOf(target).animateTo(1f, SwitchSpring) }
+                    launch { animatableOf(other(target)).animateTo(0f, SwitchSpring) }
                 }
                 // Settled: tie the page to the header again, so closing it shrinks it into the card.
                 animatableOf(target).snapTo(1f)
@@ -205,10 +185,7 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
         }
     }
 
-    /**
-     * One step back: to the page this one was opened over, or - when it grew out of the player -
-     * closed into the card. Either way the next step back is to the player.
-     */
+    // one step back, to the page this one was opened over or closed into the card when it grew out of the player, and the next step back is the player
     fun back() {
         val to = previous
         if (to == PlayerPage.NONE) {
@@ -228,6 +205,7 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
         }
         job?.cancel()
         job = scope.launch {
+            finishDrag()
             if (prepare) {
                 preparingClose = true
                 try {
@@ -245,8 +223,8 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
             }
             val fading = animatableOf(other(linked))
             coroutineScope {
-                launch { header.animateTo(0f, CloseSpring) }
-                launch { fading.animateTo(0f, SwitchTween) }
+                launch { header.animateTo(0f, PlayerPageCloseSpring) }
+                launch { fading.animateTo(0f, SwitchSpring) }
             }
         }
     }
@@ -265,16 +243,14 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
         }
     }
 
-    /**
-     * Starts a swipe that pulls [target] up out of the card. Only from the plain player - with a
-     * page open, the page's own list owns vertical drags.
-     */
+    // starts a swipe that pulls the target up out of the card, only from the plain player since an open page's list owns vertical drags
     fun beginDrag(target: PlayerPage): Boolean {
-        if (target == PlayerPage.NONE || page != PlayerPage.NONE || header.value > 0.02f) return false
+        if (dragging || target == PlayerPage.NONE || page != PlayerPage.NONE || header.value > 0.02f) return false
         job?.cancel()
         dragValue = header.value
         dragging = true
         linked = target
+        preparing = target
         job = scope.launch {
             lyrics.snapTo(0f)
             queue.snapTo(0f)
@@ -282,12 +258,7 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
         return true
     }
 
-    /**
-     * Starts a swipe that pushes the open page back down into the card, following the finger the
-     * way [beginDrag] pulls it up; [release] then settles it open or closed. Only for a page that
-     * grew out of the card: one opened over the other page goes back to that one ([back]), and one
-     * whose close has to build the deck first closes on its own.
-     */
+    // starts a swipe that pushes the open page back down into the card, only for a page that grew out of the card, one opened over the other page goes back to it
     fun beginCloseDrag(): Boolean {
         if (page == PlayerPage.NONE || previous != PlayerPage.NONE || linked != page || dragging) return false
         if (closeNeedsPreparing()) return false
@@ -301,32 +272,32 @@ internal class PlayerPageTransition(private val scope: CoroutineScope) {
     fun dragBy(delta: Float) {
         if (!dragging) return
         dragValue = (dragValue + delta).coerceIn(0f, 1f)
-        val value = dragValue
-        // A snap still queued when the finger lifts would cancel the release spring and leave the
-        // page stuck where the finger was - so it only lands while the drag is still on.
-        scope.launch { if (dragging) header.snapTo(value) }
+        if (dragValue > 0.001f && preparing != PlayerPage.NONE) preparing = PlayerPage.NONE
     }
 
-    /**
-     * Lets go: opens or falls back depending on where it is and how fast it was moving, and hands
-     * that speed to the spring so the motion carries straight on instead of restarting from rest.
-     *
-     * @param velocity progress per second, + opening.
-     */
+    // the finger drives every layer directly, only the handoff to the spring needs a snap
+    private suspend fun finishDrag() {
+        if (!dragging) return
+        try {
+            header.snapTo(dragValue)
+        } finally {
+            dragging = false
+            preparing = PlayerPage.NONE
+        }
+    }
+
     fun release(velocity: Float) {
         if (!dragging) return
-        dragging = false
         val projected = dragValue + velocity * ReleaseProjectionSec
         val open = if (kotlin.math.abs(velocity) > FlingDecides) velocity > 0f else projected > OpenThreshold
         val target = linked
         page = if (open) target else PlayerPage.NONE
         job?.cancel()
-        val from = dragValue
-        job = scope.launch {
-            header.snapTo(from)
+        job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            finishDrag()
             header.animateTo(
                 targetValue = if (open) 1f else 0f,
-                animationSpec = if (open) OpenSpring else CloseSpring,
+                animationSpec = if (open) PlayerPageOpenSpring else PlayerPageCloseSpring,
                 initialVelocity = velocity.coerceIn(-MaxCarriedVelocity, MaxCarriedVelocity),
             )
         }
@@ -349,13 +320,7 @@ internal class PlayerDeckState {
     val focusedPage: PlayerPage get() = if (frontIndex == 1) PlayerPage.QUEUE else PlayerPage.LYRICS
 }
 
-/**
- * Where the card's content and its page counterpart sit on screen, so one can grow into the other.
- *
- * Anchors are root coordinates. A lyric anchor is where its text starts (its origin, so a line the
- * card has slid sideways still lines up) at the middle of its first line; a queue anchor is the top
- * left of the song's artwork.
- */
+// where the card's content and its page counterpart sit on screen in root coordinates so one can grow into the other
 @Stable
 class CardMorphState {
     /** The front card's slot, down to the screen's bottom edge. */
@@ -377,11 +342,7 @@ internal const val CardToPageLyricScale = 17f / (32f * 1.06f)
 /** Card artwork over queue row artwork. */
 internal const val CardToPageArtScale = 28f / 44f
 
-/**
- * A rounded rect clip at an arbitrary place inside the layer. One instance is kept and moved each
- * frame: the layer asks it for a fresh outline on every run, and a new shape per frame made it
- * redo its semantics too.
- */
+// a rounded rect clip at any place inside the layer, one instance is kept and moved each frame because a new shape per frame redid its semantics too
 internal class InsetRoundRectShape : Shape {
     var left = 0f
     var top = 0f
@@ -393,11 +354,7 @@ internal class InsetRoundRectShape : Shape {
         Outline.Rounded(RoundRect(left, top, right, bottom, CornerRadius(radius, radius)))
 }
 
-/**
- * Rounded corners of one size on all four, the same maths as RoundedCornerShape (a radius too big
- * for the box shrinks to fit, none at all is a plain rectangle). One instance is kept and its
- * [radius] changed each frame, so a layer clipped to it doesn't see a new shape every frame.
- */
+// rounded corners of one size on all four like roundedcornershape, one instance is kept with its radius changed each frame so the layer doesn't see a new shape
 internal class AnimatedCornerShape : Shape {
     var radius = 0.dp
 
@@ -443,18 +400,13 @@ internal fun CardMorphState.cardRectOr(width: Float, height: Float, density: Den
 /** How dark the player behind gets at the middle of the motion. Back to clear at either end. */
 internal const val BehindDimPeak = 0.22f
 
-/**
- * The card's glass growing into the full screen, under the page that grows with it, plus a light
- * dim over the player behind. It starts as exactly the card in front (same fill, border and
- * corners) so the hand-over from the deck is invisible, and its glass thins out as it fills the
- * screen, leaving the page on the player's own background.
- */
+// the card's glass growing into the full screen under the page plus a light dim over the player, it starts exactly as the card so the hand over is invisible and thins out as it fills
 @Composable
 internal fun ExpandingCardSurface(
     transition: PlayerPageTransition,
     morph: CardMorphState,
     modifier: Modifier = Modifier,
-    look: PlayerCardLook = ClassicCardLook,
+    look: PlayerCardLook = FlagshipCardLook,
 ) {
     val active by remember {
         derivedStateOf {
@@ -494,17 +446,15 @@ internal fun ExpandingCardSurface(
     )
 }
 
-/**
- * A page's own layer. Growing out of the card, it's clipped to the growing card - the page is
- * revealed inside it, and its rows slide up into place within it. Switching between pages, it
- * crossfades with a slight zoom as before.
- */
+// a page's own layer, growing out of the card it's clipped to the card and its rows slide up within it, switching pages it crossfades with a slight zoom
 @Composable
 internal fun Modifier.pageTransitionLayer(
     page: PlayerPage,
     transition: PlayerPageTransition,
     morph: CardMorphState,
-    look: PlayerCardLook = ClassicCardLook,
+    look: PlayerCardLook = FlagshipCardLook,
+    // the fade goes onto each row instead of one buffer, which would cut soft-lit lyrics off from the background
+    modulateAlpha: Boolean = false,
     crossfadeProgress: () -> Float,
 ): Modifier {
     val cardClip = remember { InsetRoundRectShape() }
@@ -527,6 +477,7 @@ internal fun Modifier.pageTransitionLayer(
         } else {
             val p = crossfadeProgress()
             alpha = (p / 0.45f).coerceIn(0f, 1f)
+            if (modulateAlpha) compositingStrategy = CompositingStrategy.ModulateAlpha
             val s = 0.88f + 0.12f * p
             scaleX = s
             scaleY = s
@@ -536,11 +487,7 @@ internal fun Modifier.pageTransitionLayer(
     }
 }
 
-/**
- * Rows of a page arriving with it as it grows out of the card: they rise into place from lower
- * down - further down the list, further to travel, so they land as a cascade - and fade in.
- * Unclamped [e], so a fast open overshoots a hair and settles.
- */
+// rows of a page arriving as it grows out of the card, rising from lower down so they land as a cascade, unclamped so a fast open overshoots a hair and settles
 internal fun androidx.compose.ui.graphics.GraphicsLayerScope.applyPageRowEnter(
     e: Float,
     rowsBelow: Int,
@@ -554,15 +501,7 @@ internal fun androidx.compose.ui.graphics.GraphicsLayerScope.applyPageRowEnter(
 private val PageRowSlideBase = 120.dp
 private val PageRowSlideStep = 26.dp
 
-/**
- * The page's copy of the card's content - the lyric line, or the next song - growing out of the
- * card: it starts on top of the card's copy at the card's size and travels to its own place,
- * fading in as the card's copy fades out, so the two read as one thing changing size.
- *
- * @param localAnchor the anchor inside this element, matching [pageAnchor] on screen.
- * @param cardToPage the card's size over the page's.
- * @return false when there is nowhere to come from - the caller treats it as a plain row.
- */
+// the page's copy of the card's content growing out of the card, it starts on top of the card's copy and travels to its place fading in as the card's copy fades out, false when there's nowhere to come from
 internal fun androidx.compose.ui.graphics.GraphicsLayerScope.applyCardFlight(
     e: Float,
     cardAnchor: Offset,

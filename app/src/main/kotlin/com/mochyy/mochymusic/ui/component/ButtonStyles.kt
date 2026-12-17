@@ -1,5 +1,6 @@
 package com.mochyy.mochymusic.ui.component
 
+import androidx.annotation.StringRes
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
@@ -28,6 +29,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
@@ -44,27 +46,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mochyy.mochymusic.R
 
-/**
- * Transport control appearance.
- *
- * [DEFAULT] keeps the existing oversized glyphs; the rest are drawn here. The Material 3 variants
- * take their colours from the caller so they can follow the artwork palette rather than the
- * device theme.
- */
-enum class ButtonStyle(val displayName: String) {
-    DEFAULT("Default"),
-    M3_EXPRESSIVE("Material 3 Expressive"),
-    M3_EXPRESSIVE_PLAIN("Material 3 Expressive - no label"),
-    M3_TONAL("Material 3 tonal"),
-    LEGACY("Android legacy"),
+// transport control appearance, the default keeps the existing oversized glyphs and the rest are drawn here, the material 3 variants take their colours from the caller so they can follow the artwork palette instead of the device theme
+/** [displayName] is the plain English name; the UI shows [labelRes], which follows the app language. */
+enum class ButtonStyle(val displayName: String, @StringRes val labelRes: Int) {
+    DEFAULT("Default", R.string.pc_style_default),
+    M3_EXPRESSIVE("Material 3 Expressive", R.string.pc_button_m3_expressive),
+    M3_EXPRESSIVE_PLAIN("Material 3 Expressive - no label", R.string.pc_button_m3_expressive_plain),
+    M3_TONAL("Material 3 tonal", R.string.pc_button_m3_tonal),
+    LEGACY("Android legacy", R.string.pc_button_legacy),
 }
 
-/**
- * Colours for the drawn button styles.
- *
- * Defaults are the neutral white-on-glass look; the player passes an artwork-derived palette in
- * so Material 3 styles pick up the cover instead of the wallpaper.
- */
+// colours for the drawn button styles, the defaults are the neutral white on glass look and the player passes an artwork derived palette so material 3 styles pick up the cover instead of the wallpaper
 data class TransportColors(
     val accent: Color = Color.White,
     val onAccent: Color = Color.Black,
@@ -72,14 +64,7 @@ data class TransportColors(
     val onContainer: Color = Color.White,
 )
 
-/**
- * A button that taps, or - held - does something for as long as it's held: [onHoldStart] when the
- * long press lands, [onHoldEnd] when the finger lifts (or the gesture is cancelled). A tap never
- * fires after a hold. Without [onHoldStart] a long press is just a tap, like `clickable`.
- *
- * Feeds [interactionSource] the same press/release a `clickable` would, so press scaling keeps
- * working, and keeps the button's semantics.
- */
+// a button that taps or when held does something for as long as it's held, hold start fires when the long press lands and hold end when the finger lifts or the gesture is cancelled, a tap never fires after a hold, without hold start a long press is just a tap, and it feeds the interaction source the same press and release a clickable would
 @Composable
 fun Modifier.tapOrHold(
     enabled: Boolean,
@@ -203,6 +188,7 @@ private fun M3Transport(
 ) {
     val showLabel = style == ButtonStyle.M3_EXPRESSIVE
     val tonal = style == ButtonStyle.M3_TONAL
+    val haptics = LocalMochyHaptics.current
 
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -212,15 +198,17 @@ private fun M3Transport(
         M3RoundButton(
             icon = R.drawable.skip_previous,
             enabled = canSkipPrevious,
-            onClick = onPrevious,
+            onClick = {
+                haptics.play(HapticCue.SKIP)
+                onPrevious()
+            },
             container = colors.container,
             content = colors.onContainer,
             onHoldStart = hold?.onPreviousHoldStart,
             onHoldEnd = hold?.onHoldEnd,
         )
 
-        // The play control is a pill rather than a circle - the shape difference is what makes it
-        // read as primary without needing to be larger than everything else.
+        // the play control is a pill rather than a circle, the shape difference is what makes it read as primary without needing to be larger than everything else
         val interaction = remember { MutableInteractionSource() }
         val pressed by interaction.collectIsPressedAsState()
         val pillWidth by animateDpAsState(
@@ -235,20 +223,23 @@ private fun M3Transport(
                 .height(56.dp)
                 .clip(RoundedCornerShape(if (tonal) 18.dp else 28.dp))
                 .background(if (tonal) colors.container else colors.accent)
-                .clickable(interactionSource = interaction, indication = RemoteFocus, onClick = onPlayPause),
+                .clickable(interactionSource = interaction, indication = RemoteFocus) {
+                    haptics.play(if (isPlaying) HapticCue.PAUSE else HapticCue.PLAY)
+                    onPlayPause()
+                },
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 painter = painterResource(if (isPlaying) R.drawable.pause else R.drawable.play),
-                contentDescription = if (isPlaying) "Pause" else "Play",
+                contentDescription = stringResource(if (isPlaying) R.string.pause else R.string.play),
                 tint = if (tonal) colors.onContainer else colors.onAccent,
                 modifier = Modifier.size(22.dp),
             )
             if (showLabel) {
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (isPlaying) "Pause" else "Play",
+                    text = stringResource(if (isPlaying) R.string.pause else R.string.play),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium,
                     color = if (tonal) colors.onContainer else colors.onAccent,
@@ -259,7 +250,10 @@ private fun M3Transport(
         M3RoundButton(
             icon = R.drawable.skip_next,
             enabled = canSkipNext,
-            onClick = onNext,
+            onClick = {
+                haptics.play(HapticCue.SKIP)
+                onNext()
+            },
             container = colors.container,
             content = colors.onContainer,
             onHoldStart = hold?.onNextHoldStart,
@@ -308,24 +302,38 @@ private fun LegacyTransport(
     modifier: Modifier = Modifier,
     hold: TransportHold? = null,
 ) {
+    val haptics = LocalMochyHaptics.current
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(36.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LegacyGlyph(
-            R.drawable.skip_previous, canSkipPrevious, onPrevious, colors.onContainer, 34.dp,
+            R.drawable.skip_previous, canSkipPrevious,
+            {
+                haptics.play(HapticCue.SKIP)
+                onPrevious()
+            },
+            colors.onContainer, 34.dp,
             onHoldStart = hold?.onPreviousHoldStart, onHoldEnd = hold?.onHoldEnd,
         )
         LegacyGlyph(
             icon = if (isPlaying) R.drawable.pause else R.drawable.play,
             enabled = true,
-            onClick = onPlayPause,
+            onClick = {
+                haptics.play(if (isPlaying) HapticCue.PAUSE else HapticCue.PLAY)
+                onPlayPause()
+            },
             tint = colors.onContainer,
             size = 44.dp,
         )
         LegacyGlyph(
-            R.drawable.skip_next, canSkipNext, onNext, colors.onContainer, 34.dp,
+            R.drawable.skip_next, canSkipNext,
+            {
+                haptics.play(HapticCue.SKIP)
+                onNext()
+            },
+            colors.onContainer, 34.dp,
             onHoldStart = hold?.onNextHoldStart, onHoldEnd = hold?.onHoldEnd,
         )
     }
